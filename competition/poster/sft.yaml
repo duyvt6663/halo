@@ -1,0 +1,46 @@
+# Single-GPU smoke run on generated text tool-use trajectories.
+# Override dataset with the generated training JSONL and keep evaluation data separate.
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
+dataset: competition/poster/data/train.jsonl
+conversation_field: messages
+tools_field: tools
+assistant_message_template: "<|im_start|>assistant\n"
+train_on_completions_only: true
+train_on_last_assistant_only: false
+
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+bf16: true
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-4
+lr_scheduler_type: constant
+max_steps: 12
+max_length: 4096
+packing: false
+padding_free: false
+dataloader_num_workers: 0
+
+output_dir: checkpoints/poster-sft-smoke
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 12
+save_total_limit: 1
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
