@@ -11,7 +11,7 @@ python -m competition.poster score --policy oracle --count 36
 python -m unittest competition.poster.test_episode
 ```
 
-The oracle checks that each generated task has a valid solution. Training reads `train.jsonl`, which holds the oracle's messages and tool definitions. The screening split holds out layout families and ordered edit pairs. Its reference patches are available only to the scorer.
+The oracle checks that each generated task has a valid solution. Training reads `train.jsonl`. Its `messages` and `tools` fields are JSON strings so Arrow preserves optional keys and each tool's schema. The screening split holds out layout families and ordered edit pairs. Its reference patches are available only to the scorer.
 
 ### Score a model
 

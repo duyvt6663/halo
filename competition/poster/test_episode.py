@@ -1,5 +1,6 @@
 """Regression checks for the poster environment and strict evaluation."""
 
+import json
 import unittest
 import xml.etree.ElementTree as ET
 from copy import deepcopy
@@ -18,7 +19,7 @@ class PosterEpisodeTest(unittest.TestCase):
         self.assertEqual(grade_episode(self.episode, played)["requested_edits"], [True, True])
         self.assertTrue(grade_episode(self.episode, played)["success"])
         demo = demonstrate(self.episode)
-        messages = demo["messages"]
+        messages = json.loads(demo["messages"])
         self.assertEqual(sum(message["role"] == "user" for message in messages), 2)
         for assistant, tool in zip(messages, messages[1:], strict=False):
             if assistant["role"] == "assistant":
