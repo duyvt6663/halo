@@ -1,5 +1,6 @@
 """Generate original poster revision episodes and matched tool demonstrations."""
 
+import json
 from random import Random
 
 from .episode import (
@@ -95,4 +96,8 @@ def demonstrate(episode: dict) -> dict:
     result = play_episode(episode, scripted_policy(episode["edits"]))
     if not grade_episode(episode, result)["success"]:
         raise ValueError(f"Oracle failed on {episode['id']}.")
-    return {"messages": result["messages"], "tools": TOOLS}
+    # Preserve optional keys and tool-specific schemas through Arrow's column inference.
+    return {
+        "messages": json.dumps(result["messages"], ensure_ascii=False),
+        "tools": json.dumps(TOOLS, ensure_ascii=False),
+    }
