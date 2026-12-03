@@ -3,7 +3,6 @@
 import io
 from collections.abc import Iterator
 
-import pyarrow.parquet as pq
 from PIL import Image
 
 KINDS = ("graphic", "text", "photo", "background", "masked graphic")
@@ -79,6 +78,9 @@ def design_from_row(row: dict) -> dict | None:
 
 
 def iter_designs(path: str, limit: int | None = None) -> Iterator[dict]:
+    # Only data preparation reads parquet; the vLLM evaluation image has no pyarrow.
+    import pyarrow.parquet as pq  # noqa: PLC0415
+
     count = 0
     for batch in pq.ParquetFile(path).iter_batches(batch_size=32, columns=COLUMNS):
         for row in batch.to_pylist():
