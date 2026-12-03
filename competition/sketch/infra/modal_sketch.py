@@ -259,7 +259,10 @@ def evaluate(
 
     results = {}
     try:
-        for model in [MODEL] + ([run] if adapter else []):
+        chosen = ([MODEL] if "base" in models.split(",") else []) + (
+            [run] if adapter and "adapter" in models.split(",") else []
+        )
+        for model in chosen:
             for seed in [int(s) for s in seeds.split(",")]:
 
                 def one(episode, model=model, seed=seed):
@@ -323,6 +326,6 @@ def main(
         print(json.dumps({k: v for k, v in report.items() if k != "log_tail"}, indent=1))
         print("\n".join(report["log_tail"]))
     elif stage == "evaluate":
-        print(json.dumps(evaluate.remote(run=run, seeds=seeds, count=count), indent=1))
+        print(json.dumps(evaluate.remote(run=run, seeds=seeds, count=count, models=models), indent=1))
     else:
         raise SystemExit("stage must be prepare, train or evaluate")
