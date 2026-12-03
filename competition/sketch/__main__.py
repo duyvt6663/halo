@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .crello import iter_designs
+from .figures import gallery_svg, pick_gallery
 from .tasks import build_episode, grade, planned_policy, play
 
 
@@ -85,6 +86,16 @@ def score(args: argparse.Namespace) -> None:
     )
 
 
+def gallery(args: argparse.Namespace) -> None:
+    designs = iter_designs(args.parquet)
+    for _ in range(args.skip):
+        next(designs)
+    episodes = pick_gallery(designs, args.count, args.seed)
+    note = "Generated from held-out Crello designs; every gesture comes from the edit it stands for."
+    args.out.write_text(gallery_svg(episodes, args.title, note), encoding="utf-8")
+    sys.stdout.write(json.dumps([{"id": e["id"], "edits": e["edits"]} for e in episodes]) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -98,6 +109,14 @@ def main() -> None:
     command.add_argument("--transcripts", type=Path)
     command.add_argument("--images", type=Path)
     command.set_defaults(action=score)
+    command = commands.add_parser("gallery")
+    command.add_argument("--parquet", required=True)
+    command.add_argument("--count", type=int, default=4)
+    command.add_argument("--skip", type=int, default=0)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--title", default="Freehand requests the model learns to read")
+    command.add_argument("--out", type=Path, required=True)
+    command.set_defaults(action=gallery)
     args = parser.parse_args()
     args.action(args)
 
