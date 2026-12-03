@@ -4,10 +4,11 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
-from .corpus import LAYOUT_FAMILIES, build_episode, demonstrate
-from .episode import apply_patch, grade_episode, play_episode, scripted_policy
+from .corpus import LAYOUT_FAMILIES, MULTI_MARKS, NAMINGS, build_episode, build_multi_episode, demonstrate
+from .episode import apply_patches, grade_episode, play_episode, scripted_policy, turn_patches
 from .model import ChatModel
 from .scene import render_svg
 
@@ -36,25 +37,43 @@ def generate(args: argparse.Namespace) -> None:
     )
 
 
+def load_episode(args: argparse.Namespace, index: int) -> dict:
+    if args.task == "multi":
+        return build_multi_episode(args.split, index, args.seed, args.marks, args.naming)
+    return build_episode(args.split, index, args.seed)
+
+
 def score(args: argparse.Namespace) -> None:
     if args.policy == "model" and not args.model:
         raise SystemExit("--model is required for model evaluation")
     grades = []
     for index in range(args.count):
-        episode = build_episode(args.split, index, args.seed)
+        episode = load_episode(args, index)
         policy = (
             scripted_policy(episode["edits"])
             if args.policy == "oracle"
             else ChatModel(args.base_url, args.model, os.getenv("OPENAI_API_KEY"), args.sampling_seed + index)
         )
+        started = time.monotonic()
         played = play_episode(episode, policy)
-        grades.append(dict(id=episode["id"], family=episode["family"], **grade_episode(episode, played)))
+        seconds = round(time.monotonic() - started, 2)
+        grade = grade_episode(episode, played)
+        grades.append(dict(id=episode["id"], family=episode["family"], seconds=seconds, **grade))
+        if args.transcripts:
+            with args.transcripts.open("a", encoding="utf-8") as output:
+                output.write(json.dumps({"id": episode["id"], "grade": grade, "messages": played["messages"]}) + "\n")
     if args.results:
         write_jsonl(args.results, grades)
     succeeded = sum(row["success"] for row in grades)
+    tool_counts: dict[str, int] = {}
+    for row in grades:
+        for name, count in row["tool_counts"].items():
+            tool_counts[name] = tool_counts.get(name, 0) + count
     sys.stdout.write(
         json.dumps(
             {
+                "task": args.task,
+                **({"marks": args.marks, "naming": args.naming} if args.task == "multi" else {}),
                 "policy": args.policy,
                 "dataset_seed": args.seed,
                 "sampling_seed": args.sampling_seed,
@@ -67,6 +86,9 @@ def score(args: argparse.Namespace) -> None:
                     sum(row["calls"] for row in grades if row["success"]) / succeeded if succeeded else None
                 ),
                 "invalid_calls": sum(row["errors"] for row in grades),
+                "total_edits": sum(len(row["requested_edits"]) for row in grades),
+                "tool_counts": tool_counts,
+                "mean_seconds": round(sum(row["seconds"] for row in grades) / len(grades), 2),
             }
         )
         + "\n"
@@ -74,12 +96,12 @@ def score(args: argparse.Namespace) -> None:
 
 
 def preview(args: argparse.Namespace) -> None:
-    episode = build_episode(args.split, args.index, args.seed)
+    episode = load_episode(args, args.index)
     args.out.mkdir(parents=True, exist_ok=True)
     scene = episode["scene"]
     (args.out / "start.svg").write_text(render_svg(scene), encoding="utf-8")
     for turn, edit in enumerate(episode["edits"], start=1):
-        scene = apply_patch(scene, edit)
+        scene = apply_patches(scene, turn_patches(edit))
         (args.out / f"revision-{turn}.svg").write_text(render_svg(scene), encoding="utf-8")
     write_jsonl(args.out / "briefs.jsonl", episode["requests"])
 
@@ -93,6 +115,13 @@ def main() -> None:
         command.set_defaults(action=action)
         if name != "generate":
             command.add_argument("--split", choices=LAYOUT_FAMILIES, default="eval")
+            command.add_argument("--task", choices=("pairs", "multi"), default="pairs")
+            command.add_argument(
+                "--marks", type=int, choices=MULTI_MARKS, default=2, help="multi task: marks in turn one"
+            )
+            command.add_argument(
+                "--naming", choices=NAMINGS, default="marks", help="multi task: name each layer or not"
+            )
         if name == "generate":
             command.add_argument("--out", type=Path, required=True)
             command.add_argument("--train-count", type=positive_int, default=192)
@@ -104,6 +133,7 @@ def main() -> None:
             command.add_argument("--model")
             command.add_argument("--sampling-seed", type=int, default=42)
             command.add_argument("--results", type=Path)
+            command.add_argument("--transcripts", type=Path, help="append each episode's messages and grade")
         else:
             command.add_argument("--out", type=Path, required=True)
             command.add_argument("--index", type=int, default=0)
