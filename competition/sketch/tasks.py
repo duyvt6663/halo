@@ -1,0 +1,400 @@
+"""Sketch-to-edit episodes on real designs: tools, gestures, grading with tolerances, and a planned policy."""
+
+import base64
+import io
+import json
+import math
+from copy import deepcopy
+from random import Random
+
+from . import strokes
+from .crello import compose
+
+SYSTEM_PROMPT = (
+    "You edit a layered design from the user's freehand sketch. The image shows the design with pen strokes on top. "
+    "The strokes are instructions, not part of the design. An arrow moves the layer its tail starts on by the "
+    "arrow's displacement, head minus tail. A rectangle drawn over a layer resizes that layer to fit the rectangle, "
+    "keeping the layer's center. A cross or a scribble over a layer removes it. A curved arrow with a head at each "
+    "end swaps the positions of the two layers it joins. Call inspect_scene to read layer IDs and boxes in image "
+    "pixels, apply every edit in one apply_patches call, then reply in one short sentence. Change nothing else."
+)
+_OP = {
+    "type": "object",
+    "properties": {
+        "op": {"type": "string", "enum": ["move", "resize", "remove", "swap"]},
+        "id": {"type": "string"},
+        "dx": {"type": "integer"},
+        "dy": {"type": "integer"},
+        "percent": {"type": "integer"},
+        "with": {"type": "string"},
+    },
+    "required": ["op", "id"],
+    "additionalProperties": False,
+}
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_scene",
+            "description": "List the editable layers with their IDs, kinds, labels and boxes in image pixels.",
+            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_patches",
+            "description": (
+                "Apply edits in order as one step: move (dx, dy in pixels), resize (percent, around the center), "
+                "remove, or swap (exchange the centers of id and with). If any edit is invalid, none is applied."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"ops": {"type": "array", "items": _OP, "minItems": 1, "maxItems": 8}},
+                "required": ["ops"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+FIELDS = {
+    "move": {"op", "id", "dx", "dy"},
+    "resize": {"op", "id", "percent"},
+    "remove": {"op", "id"},
+    "swap": {"op", "id", "with"},
+}
+POSITION_TOLERANCE = 0.03  # of the canvas's long side
+SIZE_TOLERANCE = 0.12
+INSTRUCTIONS = (
+    "Apply my sketch.",
+    "Make the changes I marked.",
+    "Please follow the marks on the design.",
+    "Edit the design as sketched.",
+    "Do what my pen marks say.",
+    "Can you apply these edits?",
+)
+
+
+def get_layer(scene: dict, layer_id: str) -> dict | None:
+    return next((layer for layer in scene["layers"] if layer["id"] == layer_id), None)
+
+
+def _center(layer: dict) -> tuple[float, float]:
+    return layer["x"] + layer["width"] / 2, layer["y"] + layer["height"] / 2
+
+
+def apply_ops(scene: dict, ops: object) -> dict:
+    """Return the edited scene, or raise ValueError and leave it unchanged."""
+    if not isinstance(ops, list) or not 1 <= len(ops) <= 8:
+        raise ValueError("Pass ops as a list of 1 to 8 edits.")
+    result = deepcopy(scene)
+    for number, op in enumerate(ops, start=1):
+        try:
+            if not isinstance(op, dict) or op.get("op") not in FIELDS or set(op) != FIELDS[op["op"]]:
+                raise ValueError("use exactly the fields of one move, resize, remove or swap")
+            layer = get_layer(result, op["id"])
+            if layer is None or not layer["editable"]:
+                raise ValueError(f"{op['id']} is not an editable layer; call inspect_scene")
+            if any(type(op[key]) is not int for key in ("dx", "dy", "percent") if key in op):
+                raise ValueError("use integers")
+            if op["op"] == "move":
+                layer["x"] += op["dx"]
+                layer["y"] += op["dy"]
+            elif op["op"] == "resize":
+                if not 20 <= op["percent"] <= 400:
+                    raise ValueError("resize percent must be 20 to 400")
+                cx, cy = _center(layer)
+                layer["width"] = max(1, round(layer["width"] * op["percent"] / 100))
+                layer["height"] = max(1, round(layer["height"] * op["percent"] / 100))
+                layer["x"], layer["y"] = round(cx - layer["width"] / 2), round(cy - layer["height"] / 2)
+            elif op["op"] == "remove":
+                result["layers"].remove(layer)
+            else:
+                other = get_layer(result, op["with"])
+                if other is None or not other["editable"] or other is layer:
+                    raise ValueError(f"{op['with']} is not another editable layer")
+                (ax, ay), (bx, by) = _center(layer), _center(other)
+                layer["x"], layer["y"] = round(bx - layer["width"] / 2), round(by - layer["height"] / 2)
+                other["x"], other["y"] = round(ax - other["width"] / 2), round(ay - other["height"] / 2)
+        except ValueError as error:
+            raise ValueError(f"Edit {number}: {error}. No edit was applied.") from None
+    return result
+
+
+def inspect_scene(scene: dict) -> dict:
+    return {
+        "width": scene["width"],
+        "height": scene["height"],
+        "layers": [
+            {key: layer[key] for key in ("id", "kind", "label", "x", "y", "width", "height")}
+            for layer in scene["layers"]
+            if layer["editable"]
+        ],
+    }
+
+
+def _box(layer: dict) -> tuple[int, int, int, int]:
+    return layer["x"], layer["y"], layer["x"] + layer["width"], layer["y"] + layer["height"]
+
+
+def _overlap(a: dict, b: dict) -> float:
+    ax0, ay0, ax1, ay1 = _box(a)
+    bx0, by0, bx1, by1 = _box(b)
+    inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
+    return inter / max(1, min(a["width"] * a["height"], b["width"] * b["height"]))
+
+
+def _on_canvas(layer: dict, scene: dict, share: float = 0.9) -> bool:
+    x0, y0, x1, y1 = _box(layer)
+    inside = max(0, min(x1, scene["width"]) - max(x0, 0)) * max(0, min(y1, scene["height"]) - max(y0, 0))
+    return inside >= share * layer["width"] * layer["height"]
+
+
+def _candidates(scene: dict) -> list[dict]:
+    editable = [layer for layer in scene["layers"] if layer["editable"]]
+    return [
+        layer for layer in editable if all(_overlap(layer, other) <= 0.2 for other in editable if other is not layer)
+    ]
+
+
+def _sample_op(scene: dict, layer: dict, kind: str, pool: list[dict], rng: Random) -> dict | None:
+    long_side = max(scene["width"], scene["height"])
+    if kind == "move":
+        for _ in range(40):
+            length = rng.uniform(0.1, 0.35) * long_side
+            angle = rng.uniform(0, 6.2832)
+            op = {
+                "op": "move",
+                "id": layer["id"],
+                "dx": round(length * math.cos(angle)),
+                "dy": round(length * math.sin(angle)),
+            }
+            if _on_canvas(get_layer(apply_ops(scene, [op]), layer["id"]), scene):
+                return op
+        return None
+    if kind == "resize":
+        for _ in range(20):
+            percent = rng.choice((55, 60, 65, 70, 75, 80, 125, 130, 140, 150, 160, 170))
+            op = {"op": "resize", "id": layer["id"], "percent": percent}
+            if _on_canvas(get_layer(apply_ops(scene, [op]), layer["id"]), scene):
+                return op
+        return None
+    if kind == "remove":
+        return (
+            {"op": "remove", "id": layer["id"]}
+            if layer["width"] * layer["height"] <= 0.3 * scene["width"] * scene["height"]
+            else None
+        )
+    partners = [
+        other
+        for other in pool
+        if other is not layer
+        and other["kind"] == layer["kind"]
+        and 0.33 <= (layer["width"] * layer["height"]) / (other["width"] * other["height"]) <= 3
+        and ((_center(layer)[0] - _center(other)[0]) ** 2 + (_center(layer)[1] - _center(other)[1]) ** 2) ** 0.5
+        >= 0.15 * long_side
+    ]
+    if not partners:
+        return None
+    op = {"op": "swap", "id": layer["id"], "with": rng.choice(partners)["id"]}
+    swapped = apply_ops(scene, [op])
+    if _on_canvas(get_layer(swapped, op["id"]), scene) and _on_canvas(get_layer(swapped, op["with"]), scene):
+        return op
+    return None
+
+
+def _draw(scene: dict, ops: list[dict], rng: Random):
+    """Draw one gesture per edit over the composed design; return the image and the gesture notes."""
+    long_side = max(scene["width"], scene["height"])
+    layer_img, pen = strokes.overlay((scene["width"], scene["height"]))
+    color, width = strokes.pen(rng, long_side)
+    notes = []
+    for op in ops:
+        layer = get_layer(scene, op["id"])
+        if rng.random() < 0.25:
+            color, width = strokes.pen(rng, long_side)
+        if op["op"] == "move":
+            margin_x, margin_y = layer["width"] * 0.2, layer["height"] * 0.2
+            tail = (
+                rng.uniform(layer["x"] + margin_x, layer["x"] + layer["width"] - margin_x),
+                rng.uniform(layer["y"] + margin_y, layer["y"] + layer["height"] - margin_y),
+            )
+            head = (tail[0] + op["dx"], tail[1] + op["dy"])
+            strokes.arrow(pen, tail, head, color, width, rng)
+            notes.append(f"arrow from {layer['label']} ({op['id']})")
+        elif op["op"] == "resize":
+            target = get_layer(apply_ops(scene, [op]), op["id"])
+            strokes.box(pen, _box(target), color, width, rng)
+            notes.append(f"box over {layer['label']} ({op['id']})")
+        elif op["op"] == "remove":
+            strokes.cross(pen, _box(layer), color, width, rng)
+            notes.append(f"cross over {layer['label']} ({op['id']})")
+        else:
+            other = get_layer(scene, op["with"])
+            strokes.swap(pen, _center(layer), _center(other), color, width, rng)
+            notes.append(f"two-headed arrow between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
+    image = compose(scene).convert("RGBA")
+    image.alpha_composite(layer_img)
+    return image.convert("RGB"), notes
+
+
+def build_episode(design: dict, index: int, seed: int, edits: int | None = None) -> dict | None:
+    """One request on one design: 1 to 3 gestures on distinct layers, an image, and the reference edits."""
+    rng = Random(f"{seed}/{design['id']}/{index}")
+    count = edits or rng.choices((1, 2, 3), weights=(4, 4, 3))[0]
+    pool = _candidates(design)
+    rng.shuffle(pool)
+    ops, used = [], set()
+    for layer in pool:
+        if len(ops) == count:
+            break
+        if layer["id"] in used:
+            continue
+        kind = rng.choices(("move", "resize", "remove", "swap"), weights=(35, 30, 20, 15))[0]
+        op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
+        if op is None:
+            continue
+        ops.append(op)
+        used |= {op["id"], op.get("with", op["id"])}
+    if len(ops) < count:
+        return None
+    image, notes = _draw(design, ops, rng)
+    instruction = rng.choice(INSTRUCTIONS)
+    return {
+        "id": f"{design['id']}-{index}",
+        "design": design["id"],
+        "title": design["title"],
+        "scene": design,
+        "image": image,
+        "instruction": instruction,
+        "edits": ops,
+        "gestures": notes,
+    }
+
+
+def grade(episode: dict, scene: dict | None) -> dict:
+    """Each edit within tolerance, and every other layer exactly as it was."""
+    expected = apply_ops(episode["scene"], episode["edits"])
+    original = episode["scene"]
+    tolerance = POSITION_TOLERANCE * max(original["width"], original["height"])
+    targets = {op["id"] for op in episode["edits"]} | {op["with"] for op in episode["edits"] if "with" in op}
+    results = []
+    for op in episode["edits"]:
+        ids = [op["id"]] + ([op["with"]] if "with" in op else [])
+        ok = scene is not None
+        for layer_id in ids:
+            want, got = get_layer(expected, layer_id), get_layer(scene, layer_id) if scene else None
+            if want is None:
+                ok = ok and got is None
+                continue
+            if got is None:
+                ok = False
+                continue
+            (wx, wy), (gx, gy) = _center(want), _center(got)
+            ok = ok and ((wx - gx) ** 2 + (wy - gy) ** 2) ** 0.5 <= tolerance
+            ok = ok and all(abs(got[k] - want[k]) <= SIZE_TOLERANCE * want[k] + 2 for k in ("width", "height"))
+        results.append(ok)
+    untouched = scene is not None and [
+        {k: v for k, v in layer.items() if k != "image"} for layer in scene["layers"] if layer["id"] not in targets
+    ] == [
+        {k: v for k, v in layer.items() if k != "image"} for layer in original["layers"] if layer["id"] not in targets
+    ]
+    return {"success": all(results) and untouched, "edits": results, "unrelated_unchanged": untouched}
+
+
+def image_data_url(image) -> str:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def user_message(episode: dict) -> dict:
+    return {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": image_data_url(episode["image"])}},
+            {"type": "text", "text": episode["instruction"]},
+        ],
+    }
+
+
+def play(episode: dict, policy, max_calls: int = 6) -> dict:
+    """Run a policy: inspect_scene and apply_patches act on a draft; a reply ends the request and keeps it."""
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_message(episode)]
+    draft, calls, errors = episode["scene"], 0, 0
+    final = None
+    for _ in range(max_calls):
+        message = policy(messages, TOOLS)
+        messages.append(message)
+        tool_calls = message.get("tool_calls") or []
+        if not tool_calls:
+            final = draft
+            break
+        for call in tool_calls:
+            calls += 1
+            name = call["function"]["name"]
+            try:
+                arguments = json.loads(call["function"].get("arguments") or "{}")
+                if len(tool_calls) > 1:
+                    raise ValueError("Make one tool call per message.")
+                if name == "inspect_scene":
+                    observation = inspect_scene(draft)
+                elif name == "apply_patches":
+                    if not isinstance(arguments, dict) or set(arguments) != {"ops"}:
+                        raise ValueError('Pass {"ops": [...]}.')
+                    draft = apply_ops(draft, arguments["ops"])
+                    observation = {"ok": True, "applied": len(arguments["ops"])}
+                else:
+                    raise ValueError("Use inspect_scene or apply_patches.")
+            except (ValueError, json.JSONDecodeError) as error:
+                observation = {"error": str(error)}
+                errors += 1
+            messages.append(
+                {"role": "tool", "tool_call_id": call["id"], "name": name, "content": json.dumps(observation)}
+            )
+    return {"messages": messages, "scene": final, "calls": calls, "errors": errors}
+
+
+def _call(name: str, arguments: dict, call_id: str, content: str | None = None) -> dict:
+    return {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments, separators=(",", ":"))},
+            }
+        ],
+    }
+
+
+def _describe(op: dict, scene: dict) -> str:
+    label = get_layer(scene, op["id"])["label"]
+    if op["op"] == "move":
+        return f"Arrow from the {label} ({op['id']}): move by ({op['dx']}, {op['dy']})."
+    if op["op"] == "resize":
+        return f"Box over the {label} ({op['id']}): resize to {op['percent']}%."
+    if op["op"] == "remove":
+        return f"Cross over the {label} ({op['id']}): remove."
+    other = get_layer(scene, op["with"])["label"]
+    return f"Two-headed arrow between the {label} ({op['id']}) and the {other} ({op['with']}): swap."
+
+
+def planned_policy(episode: dict):
+    """The reference trajectory: inspect, apply every gesture in one call with a short plan, reply."""
+    verbs = {"move": "moved", "resize": "resized", "remove": "removed", "swap": "swapped"}
+
+    def respond(messages, _tools):
+        step = sum(1 for message in messages if message["role"] == "assistant")
+        if step == 0:
+            return _call("inspect_scene", {}, "call_0")
+        if step == 1:
+            plan = " ".join(_describe(op, episode["scene"]) for op in episode["edits"])
+            return _call("apply_patches", {"ops": episode["edits"]}, "call_1", plan)
+        done = ", ".join(
+            f"{verbs[op['op']]} the {get_layer(episode['scene'], op['id'])['label']}" for op in episode["edits"]
+        )
+        return {"role": "assistant", "content": f"Done: {done}."}
+
+    return respond
