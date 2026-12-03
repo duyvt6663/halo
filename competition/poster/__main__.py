@@ -21,6 +21,7 @@ from .corpus import (
 from .episode import apply_patches, grade_episode, play_episode, scripted_policy, turn_patches
 from .model import ChatModel
 from .scene import render_svg
+from .showcase import render_demo
 
 
 def positive_int(text: str) -> int:
@@ -123,10 +124,39 @@ def preview(args: argparse.Namespace) -> None:
     write_jsonl(args.out / "briefs.jsonl", episode["requests"])
 
 
+def showcase(args: argparse.Namespace) -> None:
+    """Draw the demo screen for one recorded multi-mark episode: its marks, the recorded result and the target."""
+    record = next(
+        (json.loads(line) for line in args.transcripts.open(encoding="utf-8") if json.loads(line)["id"] == args.id),
+        None,
+    )
+    if record is None:
+        raise SystemExit(f"{args.id} is not in {args.transcripts}")
+    head, naming, split, index = args.id.split("-")
+    style = "loose" if head.startswith("loose") else "exact"
+    episode = build_multi_episode(split, int(index), args.seed, int(head[5:]), naming, style)
+    replies = iter(message for message in record["messages"] if message["role"] == "assistant")
+    played = play_episode(episode, lambda _messages, _tools: next(replies))
+    base = played["snapshots"][0] or episode["scene"]
+    target_run = play_episode(episode, planned_policy())
+    target = apply_patches(episode["scene"], turn_patches(episode["edits"][0]))
+    svg = render_demo(episode, base, target, record["messages"], target_run["messages"])
+    if args.font_dir:
+        import base64
+
+        faces = "".join(
+            f"@font-face{{font-family:'{family}';src:url(data:font/woff2;base64,"
+            f"{base64.b64encode((args.font_dir / name).read_bytes()).decode()}) format('woff2');}}"
+            for family, name in (("Geist", "geist-latin.woff2"), ("Geist Mono", "geist-mono-latin.woff2"))
+        )
+        svg = svg.replace(">", f"><defs><style>{faces}</style></defs>", 1)
+    args.out.write_text(svg, encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, action in (("generate", generate), ("score", score), ("preview", preview)):
+    for name, action in (("generate", generate), ("score", score), ("preview", preview), ("showcase", showcase)):
         command = commands.add_parser(name, description=action.__doc__)
         command.add_argument("--seed", type=int, default=42)
         command.set_defaults(action=action)
@@ -160,6 +190,11 @@ def main() -> None:
             command.add_argument("--sampling-seed", type=int, default=42)
             command.add_argument("--results", type=Path)
             command.add_argument("--transcripts", type=Path, help="append each episode's messages and grade")
+        elif name == "showcase":
+            command.add_argument("--transcripts", type=Path, required=True, help="score --transcripts output")
+            command.add_argument("--id", required=True, help="a multi-mark episode id from that file")
+            command.add_argument("--out", type=Path, required=True)
+            command.add_argument("--font-dir", type=Path, help="embed Geist from this folder's woff2 files")
         else:
             command.add_argument("--out", type=Path, required=True)
             command.add_argument("--index", type=int, default=0)
