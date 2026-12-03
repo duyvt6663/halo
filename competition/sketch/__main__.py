@@ -136,7 +136,14 @@ def score_endpoint(args: argparse.Namespace) -> None:
 
     def one(episode):
         policy = HTTPPolicy(
-            args.base_url, args.model, args.temperature, args.top_p, args.seed, args.max_tokens, api_key
+            args.base_url,
+            args.model,
+            args.temperature,
+            args.top_p,
+            args.seed,
+            args.max_tokens,
+            api_key,
+            args.seed_field,
         )
         started = time.monotonic()
         try:
@@ -231,6 +238,9 @@ def main() -> None:
     command.add_argument("--top-p", type=float, default=0.8)
     command.add_argument("--max-tokens", type=int, default=2048)
     command.add_argument("--concurrency", type=int, default=6)
+    command.add_argument(
+        "--seed-field", default="seed", help="the request field for the seed; Mistral uses random_seed"
+    )
     command.add_argument("--out", type=Path, required=True)
     command.set_defaults(action=score_endpoint)
     args = parser.parse_args()
