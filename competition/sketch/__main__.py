@@ -8,7 +8,14 @@ from pathlib import Path
 
 from .crello import iter_designs
 from .figures import gallery_svg, pick_gallery
+from .showcase import render_demo
 from .tasks import build_episode, grade, planned_policy, play
+
+
+def _replay(episode: dict, record: dict) -> tuple:
+    replies = iter(message for message in record["messages"] if message["role"] == "assistant")
+    played = play(episode, lambda _messages, _tools: next(replies, {"role": "assistant", "content": "Done."}))
+    return played["scene"], record["messages"], played["calls"]
 
 
 def episodes(parquet: str, count: int, seed: int, skip: int = 0):
@@ -96,6 +103,27 @@ def gallery(args: argparse.Namespace) -> None:
     sys.stdout.write(json.dumps([{"id": e["id"], "edits": e["edits"]} for e in episodes]) + "\n")
 
 
+def showcase(args: argparse.Namespace) -> None:
+    """Draw the demo screen for one evaluation episode from recorded base and adapter runs."""
+    design_id = args.id.rsplit("-", 1)[0]
+    design = next(d for d in iter_designs(args.parquet) if d["id"] == design_id)
+    episode = build_episode(design, int(args.id.rsplit("-", 1)[1]), args.seed)
+    base = next(json.loads(line) for line in args.base.open(encoding="utf-8") if json.loads(line)["id"] == args.id)
+    if args.adapter:
+        record = next(
+            json.loads(line) for line in args.adapter.open(encoding="utf-8") if json.loads(line)["id"] == args.id
+        )
+        other, title, sub = _replay(episode, record), "Our adapter", args.adapter_note
+    else:
+        played = play(episode, planned_policy(episode))
+        other, title, sub = (
+            (played["scene"], played["messages"], played["calls"]),
+            "Our adapter",
+            "reference result until the adapter runs",
+        )
+    args.out.write_text(render_demo(episode, _replay(episode, base), other, title, sub, args.note), encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -117,6 +145,16 @@ def main() -> None:
     command.add_argument("--title", default="Freehand requests the model learns to read")
     command.add_argument("--out", type=Path, required=True)
     command.set_defaults(action=gallery)
+    command = commands.add_parser("showcase")
+    command.add_argument("--parquet", required=True, help="the Crello test shard the episode came from")
+    command.add_argument("--id", required=True, help="an evaluation episode id")
+    command.add_argument("--seed", type=int, default=1042, help="the seed prepare used for evaluation episodes")
+    command.add_argument("--base", type=Path, required=True, help="the base model's eval-*.jsonl")
+    command.add_argument("--adapter", type=Path, help="the adapter's eval-*.jsonl")
+    command.add_argument("--adapter-note", default="LoRA SFT, recorded run")
+    command.add_argument("--note", default="Drawn from recorded runs on Crello's test split.")
+    command.add_argument("--out", type=Path, required=True)
+    command.set_defaults(action=showcase)
     args = parser.parse_args()
     args.action(args)
 
