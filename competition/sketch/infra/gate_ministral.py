@@ -373,7 +373,7 @@ def train(max_steps: int = 0, run: str = "run", full: bool = False) -> dict:
         "dataset": str(dataset),
         "output_dir": str(RUN / "model"),  # Halo refuses a non-empty output_dir; config and log sit beside it
         "max_steps": steps,
-        "save_steps": steps,
+        "save_steps": min(steps, 200),  # a checkpoint every 200 steps, so a lost run can resume
     }
     (RUN / "sft.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     peak = {"mib": 0}
