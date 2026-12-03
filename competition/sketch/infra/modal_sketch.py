@@ -173,20 +173,28 @@ SFT_BASE = {
 
 
 @app.function(image=train_image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=3 * 3600, **ONCE)
-def train(run: str, epochs: float = 1.0, learning_rate: float = 1.0e-4) -> dict:
+def train(run: str, epochs: float = 1.0, learning_rate: float = 1.0e-4, limit: int = 0) -> dict:
+    """limit > 0 trains on the first limit rows of train.jsonl, the subset the model gates (gate_*.py) train on."""
+    import itertools
     import subprocess
     import time
 
     import yaml
 
-    rows = sum(1 for _ in (DATA / "train.jsonl").open(encoding="utf-8"))
-    per_step = SFT_BASE["per_device_train_batch_size"] * SFT_BASE["gradient_accumulation_steps"]
-    steps = max(1, math.ceil(rows * epochs / per_step))
     out_dir = RUNS / run
     out_dir.mkdir(parents=True, exist_ok=True)
+    dataset = DATA / "train.jsonl"
+    if limit:
+        subset = out_dir / f"train-first{limit}.jsonl"
+        with dataset.open(encoding="utf-8") as source:
+            subset.write_text("".join(itertools.islice(source, limit)), encoding="utf-8")
+        dataset = subset
+    rows = sum(1 for _ in dataset.open(encoding="utf-8"))
+    per_step = SFT_BASE["per_device_train_batch_size"] * SFT_BASE["gradient_accumulation_steps"]
+    steps = max(1, math.ceil(rows * epochs / per_step))
     config = {
         **SFT_BASE,
-        "dataset": str(DATA / "train.jsonl"),
+        "dataset": str(dataset),
         "output_dir": str(out_dir / "model"),  # Halo refuses a non-empty output_dir; the config and log sit beside it
         "max_steps": steps,
         "save_steps": steps,
@@ -329,11 +337,12 @@ def main(
     per_design: int = 2,
     epochs: float = 1.0,
     models: str = "base,adapter",
+    limit: int = 0,
 ) -> None:
     if stage == "prepare":
         print(json.dumps(prepare.remote(per_design=per_design, eval_count=count), indent=1))
     elif stage == "train":
-        report = train.remote(run, epochs=epochs)
+        report = train.remote(run, epochs=epochs, limit=limit)
         print(json.dumps({k: v for k, v in report.items() if k != "log_tail"}, indent=1))
         print("\n".join(report["log_tail"]))
     elif stage == "evaluate":
