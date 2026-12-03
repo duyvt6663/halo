@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -124,6 +125,70 @@ def showcase(args: argparse.Namespace) -> None:
     args.out.write_text(render_demo(episode, _replay(episode, base), other, title, sub, args.note), encoding="utf-8")
 
 
+def score_endpoint(args: argparse.Namespace) -> None:
+    """Score a model behind any OpenAI-compatible endpoint on prepared evaluation episodes (eval.jsonl)."""
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415 - only this command runs episodes in threads
+
+    from .http_policy import HTTPPolicy  # noqa: PLC0415 - keeps the local scorer free of network code
+
+    episodes = [json.loads(line) for line in args.episodes.open(encoding="utf-8")][: args.count]
+    api_key = os.environ.get(args.api_key_env) if args.api_key_env else None
+
+    def one(episode):
+        policy = HTTPPolicy(
+            args.base_url, args.model, args.temperature, args.top_p, args.seed, args.max_tokens, api_key
+        )
+        started = time.monotonic()
+        try:
+            played = play(episode, policy)
+            outcome, error = grade(episode, played["scene"]), None
+        except Exception as exc:  # noqa: BLE001 - a failed request scores as a failed episode
+            played = {"calls": 0, "errors": 1, "messages": []}
+            outcome = {"success": False, "edits": [False] * len(episode["edits"]), "unrelated_unchanged": False}
+            error = repr(exc)[:300]
+        return {
+            "id": episode["id"],
+            "ops": [op["op"] for op in episode["edits"]],
+            **outcome,
+            "calls": played["calls"],
+            "errors": played["errors"],
+            "prompt_tokens": policy.prompt_tokens,
+            "completion_tokens": policy.completion_tokens,
+            "seconds": round(time.monotonic() - started, 2),
+            "error": error,
+            "messages": [m for m in played["messages"] if m["role"] != "user"],
+        }
+
+    with ThreadPoolExecutor(args.concurrency) as pool:
+        rows = list(pool.map(one, episodes))
+    with args.out.open("w", encoding="utf-8") as out:
+        for row in rows:
+            out.write(json.dumps(row) + "\n")
+    by_op: dict[str, list[bool]] = {}
+    for row in rows:
+        for op, ok in zip(row["ops"], row["edits"], strict=True):
+            by_op.setdefault(op, []).append(ok)
+    sys.stdout.write(
+        json.dumps(
+            {
+                "model": args.model,
+                "seed": args.seed,
+                "episodes": len(rows),
+                "passed": sum(r["success"] for r in rows),
+                "pass_rate": round(sum(r["success"] for r in rows) / max(1, len(rows)), 4),
+                "edit_accuracy": {op: round(sum(v) / len(v), 4) for op, v in by_op.items()},
+                "unrelated_unchanged": sum(r["unrelated_unchanged"] for r in rows),
+                "invalid_calls": sum(r["errors"] for r in rows),
+                "request_errors": sum(1 for r in rows if r["error"]),
+                "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
+                "completion_tokens": sum(r["completion_tokens"] for r in rows),
+                "mean_seconds": round(sum(r["seconds"] for r in rows) / max(1, len(rows)), 2),
+            }
+        )
+        + "\n"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -155,6 +220,19 @@ def main() -> None:
     command.add_argument("--note", default="Drawn from recorded runs on Crello's test split.")
     command.add_argument("--out", type=Path, required=True)
     command.set_defaults(action=showcase)
+    command = commands.add_parser("score-endpoint")
+    command.add_argument("--episodes", type=Path, required=True, help="eval.jsonl from the prepare stage")
+    command.add_argument("--base-url", required=True, help="an OpenAI-compatible base URL ending in /v1")
+    command.add_argument("--model", required=True)
+    command.add_argument("--api-key-env", help="name of the environment variable holding the API key")
+    command.add_argument("--count", type=int, default=200)
+    command.add_argument("--seed", type=int, default=0)
+    command.add_argument("--temperature", type=float, default=0.7)
+    command.add_argument("--top-p", type=float, default=0.8)
+    command.add_argument("--max-tokens", type=int, default=2048)
+    command.add_argument("--concurrency", type=int, default=6)
+    command.add_argument("--out", type=Path, required=True)
+    command.set_defaults(action=score_endpoint)
     args = parser.parse_args()
     args.action(args)
 
