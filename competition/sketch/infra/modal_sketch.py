@@ -187,7 +187,7 @@ def train(run: str, epochs: float = 1.0, learning_rate: float = 1.0e-4) -> dict:
     config = {
         **SFT_BASE,
         "dataset": str(DATA / "train.jsonl"),
-        "output_dir": str(out_dir),
+        "output_dir": str(out_dir / "model"),  # Halo refuses a non-empty output_dir; the config and log sit beside it
         "max_steps": steps,
         "save_steps": steps,
         "learning_rate": learning_rate,
@@ -214,7 +214,7 @@ def train(run: str, epochs: float = 1.0, learning_rate: float = 1.0e-4) -> dict:
 
 
 def _adapter(run: str) -> Path | None:
-    checkpoints = sorted((RUNS / run).glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
+    checkpoints = sorted((RUNS / run / "model").glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
     return checkpoints[-1] if checkpoints else None
 
 
