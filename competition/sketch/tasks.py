@@ -271,14 +271,14 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None)
             break
         if layer["id"] in used:
             continue
-        kind = rng.choices(("move", "resize", "remove", "swap"), weights=(35, 30, 20, 15))[0]
+        kind = rng.choices(("move", "resize", "remove", "swap"), weights=(30, 27, 18, 25))[0]
         op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
         if op is None or any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops):
             continue
         ops.append(op)
         used |= {op["id"], op.get("with", op["id"])}
-    if len(ops) < count:
-        return None
+    if not ops:
+        return None  # a design with no editable layer that fits a gesture
     image, notes = _draw(design, ops, rng)
     instruction = rng.choice(INSTRUCTIONS)
     return {

@@ -63,7 +63,8 @@ serve_image = (
     .env({"HF_HOME": "/mnt/halo/hf"})
     .add_local_dir(str(HERE), f"{CODE}/competition", ignore=["**/__pycache__", "**/data/**"])
 )
-TRAIN_SHARDS = (0, 2, 3, 4, 5, 6)  # shard 1 is the local preview baseline's held-out set
+TRAIN_SHARDS = (0, 2, 3, 4, 5, 6, 7, 8, 9, 10)  # shard 1 is the local preview baseline's held-out set
+TEST_SHARDS = (0, 1)
 
 
 def _shard_rows(shard: int, per_design: int, seed: int) -> dict:
@@ -93,7 +94,7 @@ def _shard_rows(shard: int, per_design: int, seed: int) -> dict:
     return {"shard": shard, "designs": designs, "rows": rows, "gestures": gestures}
 
 
-@app.function(image=train_image, cpu=8, memory=32768, volumes={"/mnt/halo": volume}, timeout=90 * 60, **ONCE)
+@app.function(image=train_image, cpu=12, memory=49152, volumes={"/mnt/halo": volume}, timeout=90 * 60, **ONCE)
 def prepare(per_design: int = 2, eval_count: int = 200, seed: int = 42) -> dict:
     import sys
     from concurrent.futures import ProcessPoolExecutor
@@ -116,15 +117,18 @@ def prepare(per_design: int = 2, eval_count: int = 200, seed: int = 42) -> dict:
             part = DATA / f"train-{shard:02d}.jsonl"
             out.write(part.read_text(encoding="utf-8"))
             part.unlink()
-    test = hf_hub_download("cyberagent/crello", "data/test-00000-of-00004.parquet", repo_type="dataset")
     made = 0
     with (DATA / "eval.jsonl").open("w", encoding="utf-8") as out:
-        for design in iter_designs(test):
-            episode = build_episode(design, 0, seed + 1000)
-            if episode is None:
-                continue
-            out.write(json.dumps(eval_record(episode)) + "\n")
-            made += 1
+        for shard in TEST_SHARDS:
+            test = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
+            for design in iter_designs(test):
+                episode = build_episode(design, 0, seed + 1000)
+                if episode is None:
+                    continue
+                out.write(json.dumps(eval_record(episode)) + "\n")
+                made += 1
+                if made >= eval_count:
+                    break
             if made >= eval_count:
                 break
     volume.commit()
