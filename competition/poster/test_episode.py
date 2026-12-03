@@ -5,7 +5,19 @@ import unittest
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 
-from .corpus import EDIT_SEQUENCES, LAYOUT_FAMILIES, MULTI_MARKS, build_episode, build_multi_episode, demonstrate
+from .corpus import (
+    EDIT_SEQUENCES,
+    LAYOUT_FAMILIES,
+    LOOSE_MARGIN,
+    MULTI_CONFIGS,
+    MULTI_MARKS,
+    build_episode,
+    build_multi_episode,
+    build_multi_mix,
+    demonstrate,
+    nearest_layer,
+    planned_policy,
+)
 from .episode import (
     apply_patch,
     apply_patches,
@@ -98,6 +110,54 @@ class PosterEpisodeTest(unittest.TestCase):
         after = {item.get("id") for item in ET.fromstring(render_svg(removed)).iter()}
         self.assertIn("paw", before)
         self.assertEqual(after, before - {"paw"})
+
+
+class LooseMarkEpisodeTest(unittest.TestCase):
+    def test_every_mark_resolves_to_its_target_by_assignment_or_nearest_layer(self):
+        for split in LAYOUT_FAMILIES:
+            for naming in ("marks", "mixed", "named"):
+                for marks in MULTI_MARKS:
+                    for index in range(10):
+                        episode = build_multi_episode(split, index, 42, marks, naming, "loose")
+                        scene = episode["scene"]
+                        for request, patches in zip(episode["requests"], episode["edits"], strict=True):
+                            for mark in request["sketch"]:
+                                anchor = mark.get("start", mark.get("center"))
+                                assigned = f"{mark['id']}: " in request["instruction"]
+                                target, gap = nearest_layer(scene, *anchor)
+                                if not assigned:
+                                    self.assertGreaterEqual(gap, LOOSE_MARGIN, episode["id"])
+                                    self.assertIn(target, {patch["id"] for patch in patches}, episode["id"])
+                            if naming == "mixed" and len(patches) > 1:
+                                self.assertIn(": ", request["instruction"])
+                                self.assertIn("Apply the other marks.", request["instruction"])
+                            scene = apply_patches(scene, patches)
+                        played = play_episode(episode, scripted_policy(episode["edits"]))
+                        self.assertTrue(grade_episode(episode, played)["success"], episode["id"])
+
+    def test_mixed_naming_needs_loose_marks(self):
+        with self.assertRaisesRegex(ValueError, "loose"):
+            build_multi_episode("eval", 0, 42, 2, "mixed")
+
+
+class PlannedPolicyTest(unittest.TestCase):
+    def test_visible_information_solves_every_style_and_mark_count(self):
+        for split in LAYOUT_FAMILIES:
+            for style, naming in MULTI_CONFIGS:
+                for marks in MULTI_MARKS:
+                    for index in range(8):
+                        episode = build_multi_episode(split, index, 42, marks, naming, style)
+                        grade = grade_episode(episode, play_episode(episode, planned_policy()))
+                        self.assertTrue(grade["success"], episode["id"])
+                        self.assertEqual(grade["calls"], 4)
+
+    def test_demonstration_batches_edits_and_ends_with_a_reply(self):
+        episode = build_multi_mix("train", 17, 42)
+        messages = json.loads(demonstrate(episode, planned_policy())["messages"])
+        calls = [m["tool_calls"][0]["function"]["name"] for m in messages if m.get("tool_calls")]
+        self.assertEqual(calls, ["inspect_scene", "apply_patches", "inspect_scene", "apply_patch"])
+        self.assertEqual(messages[-1]["role"], "assistant")
+        self.assertTrue(messages[-1]["content"].startswith("Done: "))
 
 
 class MultiMarkEpisodeTest(unittest.TestCase):

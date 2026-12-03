@@ -7,7 +7,17 @@ import sys
 import time
 from pathlib import Path
 
-from .corpus import LAYOUT_FAMILIES, MULTI_MARKS, NAMINGS, build_episode, build_multi_episode, demonstrate
+from .corpus import (
+    LAYOUT_FAMILIES,
+    MULTI_MARKS,
+    NAMINGS,
+    STYLES,
+    build_episode,
+    build_multi_episode,
+    build_multi_mix,
+    demonstrate,
+    planned_policy,
+)
 from .episode import apply_patches, grade_episode, play_episode, scripted_policy, turn_patches
 from .model import ChatModel
 from .scene import render_svg
@@ -28,9 +38,13 @@ def write_jsonl(path: Path, rows) -> None:
 
 def generate(args: argparse.Namespace) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
-    train = [build_episode("train", index, args.seed) for index in range(args.train_count)]
-    screening = [build_episode("eval", index, args.seed) for index in range(args.eval_count)]
-    write_jsonl(args.out / "train.jsonl", map(demonstrate, train))
+    build = build_multi_mix if args.task == "multi" else build_episode
+    train = [build("train", index, args.seed) for index in range(args.train_count)]
+    screening = [build("eval", index, args.seed) for index in range(args.eval_count)]
+    if args.task == "multi":
+        write_jsonl(args.out / "train.jsonl", (demonstrate(episode, planned_policy()) for episode in train))
+    else:
+        write_jsonl(args.out / "train.jsonl", map(demonstrate, train))
     write_jsonl(args.out / "screening.jsonl", screening)
     sys.stdout.write(
         json.dumps({"demonstrations": len(train), "screening": len(screening), "output": str(args.out)}) + "\n"
@@ -39,7 +53,7 @@ def generate(args: argparse.Namespace) -> None:
 
 def load_episode(args: argparse.Namespace, index: int) -> dict:
     if args.task == "multi":
-        return build_multi_episode(args.split, index, args.seed, args.marks, args.naming)
+        return build_multi_episode(args.split, index, args.seed, args.marks, args.naming, args.style)
     return build_episode(args.split, index, args.seed)
 
 
@@ -49,11 +63,14 @@ def score(args: argparse.Namespace) -> None:
     grades = []
     for index in range(args.count):
         episode = load_episode(args, index)
-        policy = (
-            scripted_policy(episode["edits"])
-            if args.policy == "oracle"
-            else ChatModel(args.base_url, args.model, os.getenv("OPENAI_API_KEY"), args.sampling_seed + index)
-        )
+        if args.policy == "oracle":
+            policy = scripted_policy(episode["edits"])
+        elif args.policy == "planned":
+            if args.task != "multi":
+                raise SystemExit("--policy planned reads multi-mark requests; use --task multi")
+            policy = planned_policy()
+        else:
+            policy = ChatModel(args.base_url, args.model, os.getenv("OPENAI_API_KEY"), args.sampling_seed + index)
         started = time.monotonic()
         played = play_episode(episode, policy)
         seconds = round(time.monotonic() - started, 2)
@@ -73,7 +90,7 @@ def score(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "task": args.task,
-                **({"marks": args.marks, "naming": args.naming} if args.task == "multi" else {}),
+                **({"marks": args.marks, "naming": args.naming, "style": args.style} if args.task == "multi" else {}),
                 "policy": args.policy,
                 "dataset_seed": args.seed,
                 "sampling_seed": args.sampling_seed,
@@ -122,12 +139,21 @@ def main() -> None:
             command.add_argument(
                 "--naming", choices=NAMINGS, default="marks", help="multi task: name each layer or not"
             )
+            command.add_argument(
+                "--style",
+                choices=STYLES,
+                default="exact",
+                help="multi task: marks inside layers, or nearest-layer marks",
+            )
         if name == "generate":
             command.add_argument("--out", type=Path, required=True)
+            command.add_argument(
+                "--task", choices=("pairs", "multi"), default="pairs", help="multi: mixed mark counts and styles"
+            )
             command.add_argument("--train-count", type=positive_int, default=192)
             command.add_argument("--eval-count", type=positive_int, default=36)
         elif name == "score":
-            command.add_argument("--policy", choices=("oracle", "model"), required=True)
+            command.add_argument("--policy", choices=("oracle", "planned", "model"), required=True)
             command.add_argument("--count", type=positive_int, default=36)
             command.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
             command.add_argument("--model")
