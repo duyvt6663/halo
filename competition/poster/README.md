@@ -25,6 +25,22 @@ python -m competition.poster score --policy model \
 
 Use `--base-url` for a different endpoint, and `OPENAI_API_KEY` if it requires a credential. The result JSON has strict episode pass rate, requested-edit and preservation counts, invalid calls, and mean calls on successful episodes.
 
+### Multi-mark requests
+
+One request can carry one to four sketch marks, and the `apply_patches` tool applies several operations at once, or none if any is invalid. A plain reply also ends a request and keeps a valid draft. Requests come in two mark styles and three namings:
+
+- `--style exact` puts each mark inside its layer. `--style loose` gives marks ids and lets them land near a layer. An unassigned mark edits the layer nearest its anchor, with a 12-pixel margin over the next layer.
+- `--naming named` assigns every mark to a layer by its label, `marks` assigns none, and `mixed` (loose only) assigns some. Assigned loose marks sit between two layers, so the label decides.
+
+```sh
+python -m competition.poster score --policy model --task multi --style loose --naming mixed --marks 3 \
+  --model Qwen/Qwen3-4B-Instruct-2507 --count 12 --transcripts /tmp/poster-multi.jsonl
+python -m competition.poster score --policy planned --task multi --style loose --naming mixed --marks 3 --count 12
+python -m competition.poster generate --task multi --out competition/poster/data-multi --train-count 1200 --eval-count 120
+```
+
+The `planned` policy reads only what a model sees: the request and the `inspect_scene` result. It resolves each mark, applies every edit in one call with a short plan, and replies. It solves every generated episode in four tool calls and writes the multi-mark demonstrations, which `sft-multi.yaml` trains on.
+
 ### Run a LoRA smoke job
 
 Inside the Halo GPU image with this checkout mounted at `/workspace`:
