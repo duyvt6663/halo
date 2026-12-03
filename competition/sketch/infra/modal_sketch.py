@@ -28,7 +28,8 @@ ROOT = Path("/mnt/halo")
 DATA = ROOT / "sketch" / "data"
 RUNS = ROOT / "sketch" / "runs"
 CODE = "/opt/sketch"
-HERE = Path(__file__).resolve().parents[2]  # the competition package
+# The competition package, added to the images from this machine; inside a container the image is already built.
+HERE = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/nonexistent")
 ONCE = {"max_containers": 1, "retries": 0}
 
 app = modal.App("halo-sketch")
