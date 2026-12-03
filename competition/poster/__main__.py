@@ -1,6 +1,7 @@
 """Command line for generating and scoring Halo poster revisions."""
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -142,8 +143,6 @@ def showcase(args: argparse.Namespace) -> None:
     target = apply_patches(episode["scene"], turn_patches(episode["edits"][0]))
     svg = render_demo(episode, base, target, record["messages"], target_run["messages"])
     if args.font_dir:
-        import base64
-
         faces = "".join(
             f"@font-face{{font-family:'{family}';src:url(data:font/woff2;base64,"
             f"{base64.b64encode((args.font_dir / name).read_bytes()).decode()}) format('woff2');}}"
