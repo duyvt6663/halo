@@ -238,6 +238,27 @@ def _draw(scene: dict, ops: list[dict], rng: Random):
     return image.convert("RGB"), notes
 
 
+def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
+    """The area a gesture's strokes cover, so two gestures in one request never cross."""
+    layer = get_layer(scene, op["id"])
+    x0, y0, x1, y1 = _box(layer)
+    if op["op"] == "move":
+        x0, y0 = min(x0, x0 + op["dx"]), min(y0, y0 + op["dy"])
+        x1, y1 = max(x1, x1 + op["dx"]), max(y1, y1 + op["dy"])
+    elif op["op"] == "resize":
+        nx0, ny0, nx1, ny1 = _box(get_layer(apply_ops(scene, [op]), op["id"]))
+        x0, y0, x1, y1 = min(x0, nx0), min(y0, ny0), max(x1, nx1), max(y1, ny1)
+    elif op["op"] == "swap":
+        ox0, oy0, ox1, oy1 = _box(get_layer(scene, op["with"]))
+        x0, y0, x1, y1 = min(x0, ox0), min(y0, oy0), max(x1, ox1), max(y1, oy1)
+    pad = 0.01 * max(scene["width"], scene["height"])
+    return x0 - pad, y0 - pad, x1 + pad, y1 + pad
+
+
+def _crosses(a, b) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
 def build_episode(design: dict, index: int, seed: int, edits: int | None = None) -> dict | None:
     """One request on one design: 1 to 3 gestures on distinct layers, an image, and the reference edits."""
     rng = Random(f"{seed}/{design['id']}/{index}")
@@ -252,7 +273,7 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None)
             continue
         kind = rng.choices(("move", "resize", "remove", "swap"), weights=(35, 30, 20, 15))[0]
         op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
-        if op is None:
+        if op is None or any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops):
             continue
         ops.append(op)
         used |= {op["id"], op.get("with", op["id"])}
