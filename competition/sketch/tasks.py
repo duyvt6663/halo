@@ -324,16 +324,17 @@ def grade(episode: dict, scene: dict | None) -> dict:
 
 
 def image_data_url(image) -> str:
+    """JPEG at quality 90, the same encoding for training rows, evaluation and the demo."""
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+    image.convert("RGB").save(buffer, format="JPEG", quality=90)
+    return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 
 def user_message(episode: dict) -> dict:
     return {
         "role": "user",
         "content": [
-            {"type": "image_url", "image_url": {"url": image_data_url(episode["image"])}},
+            {"type": "image_url", "image_url": {"url": episode.get("image_url") or image_data_url(episode["image"])}},
             {"type": "text", "text": episode["instruction"]},
         ],
     }
@@ -419,3 +420,35 @@ def planned_policy(episode: dict):
         return {"role": "assistant", "content": f"Done: {done}."}
 
     return respond
+
+
+def _without_pixels(scene: dict) -> dict:
+    return {**scene, "layers": [{k: v for k, v in layer.items() if k != "image"} for layer in scene["layers"]]}
+
+
+def eval_record(episode: dict) -> dict:
+    """An episode as JSON: the request image as a data URL, and layer geometry without the layers' own pixels."""
+    return {
+        "id": episode["id"],
+        "instruction": episode["instruction"],
+        "image_url": image_data_url(episode["image"]),
+        "scene": _without_pixels(episode["scene"]),
+        "edits": episode["edits"],
+    }
+
+
+def training_row(episode: dict) -> dict:
+    """Halo's VLM SFT row: messages and tools as JSON strings, with the image part in the user turn."""
+    played = play(episode, planned_policy(episode))
+    if not grade(episode, played["scene"])["success"]:
+        raise ValueError(f"Reference trajectory failed on {episode['id']}.")
+    messages = []
+    for message in played["messages"]:
+        if isinstance(message.get("content"), list):
+            content = [
+                {"type": "image", "image": part["image_url"]["url"]} if part["type"] == "image_url" else part
+                for part in message["content"]
+            ]
+            message = {**message, "content": content}
+        messages.append(message)
+    return {"id": episode["id"], "messages": json.dumps(messages), "tools": json.dumps(TOOLS)}
