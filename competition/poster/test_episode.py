@@ -5,8 +5,16 @@ import unittest
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 
-from .corpus import EDIT_SEQUENCES, LAYOUT_FAMILIES, build_episode, demonstrate
-from .episode import apply_patch, get_layer, grade_episode, play_episode, scripted_policy, tool_message
+from .corpus import EDIT_SEQUENCES, LAYOUT_FAMILIES, MULTI_MARKS, build_episode, build_multi_episode, demonstrate
+from .episode import (
+    apply_patch,
+    apply_patches,
+    get_layer,
+    grade_episode,
+    play_episode,
+    scripted_policy,
+    tool_message,
+)
 from .scene import render_svg
 
 
@@ -90,6 +98,87 @@ class PosterEpisodeTest(unittest.TestCase):
         after = {item.get("id") for item in ET.fromstring(render_svg(removed)).iter()}
         self.assertIn("paw", before)
         self.assertEqual(after, before - {"paw"})
+
+
+class MultiMarkEpisodeTest(unittest.TestCase):
+    def test_reference_solves_every_mark_count_and_split(self):
+        for split in LAYOUT_FAMILIES:
+            for marks in MULTI_MARKS:
+                for index in range(12):
+                    episode = build_multi_episode(split, index, 42, marks, "marks")
+                    self.assertEqual(len(episode["edits"][0]), marks)
+                    self.assertEqual(len(episode["requests"][0]["sketch"]), marks)
+                    played = play_episode(episode, scripted_policy(episode["edits"]))
+                    self.assertTrue(grade_episode(episode, played)["success"], episode["id"])
+
+    def test_namings_share_scene_edits_and_marks(self):
+        named = build_multi_episode("eval", 3, 42, 3, "named")
+        marks = build_multi_episode("eval", 3, 42, 3, "marks")
+        self.assertEqual(named["scene"], marks["scene"])
+        self.assertEqual(named["edits"], marks["edits"])
+        for left, right in zip(named["requests"], marks["requests"], strict=True):
+            self.assertEqual(left["sketch"], right["sketch"])
+        self.assertNotIn("Paw print", marks["requests"][0]["instruction"])
+
+    def test_batch_is_atomic(self):
+        scene = build_multi_episode("eval", 0, 42, 2, "marks")["scene"]
+        good = {"op": "remove", "id": "paw"}
+        with self.assertRaisesRegex(ValueError, "Operation 2: .*No operation was applied"):
+            apply_patches(scene, [good, {"op": "remove", "id": "paw"}])
+        self.assertIsNotNone(get_layer(scene, "paw"))
+        with self.assertRaisesRegex(ValueError, "list of 1 to 8"):
+            apply_patches(scene, [])
+
+    def test_bare_operation_list_gets_an_actionable_error(self):
+        episode = build_multi_episode("eval", 0, 42, 1, "named")
+
+        def bare_list(messages, _tools):
+            message = tool_message("apply_patches", {}, f"call_{len(messages)}")
+            message["tool_calls"][0]["function"]["arguments"] = json.dumps(episode["edits"][0])
+            return message
+
+        played = play_episode(episode, bare_list)
+        self.assertEqual(
+            json.loads(played["messages"][3]["content"])["error"], 'Wrap the operations in an object: {"ops": [...]}.'
+        )
+
+    def test_a_final_reply_commits_a_valid_draft_in_the_multi_task(self):
+        episode = build_multi_episode("eval", 2, 42, 2, "marks")
+        turns = iter(
+            [("apply_patches", {"ops": episode["edits"][0]}), None, ("apply_patch", episode["edits"][1][0]), None]
+        )
+
+        def reply_to_finish(messages, _tools):
+            step = next(turns)
+            if step is None:
+                return {"role": "assistant", "content": "Done."}
+            return tool_message(*step, f"call_{len(messages)}")
+
+        grade = grade_episode(episode, play_episode(episode, reply_to_finish))
+        self.assertTrue(grade["success"])
+        self.assertEqual(grade["calls"], 2)
+
+    def test_single_patches_also_pass_and_a_missed_mark_fails(self):
+        episode = build_multi_episode("eval", 1, 42, 3, "marks")
+        one_at_a_time = [patch for turn in episode["edits"] for patch in turn]
+        calls = iter(
+            [("inspect_scene", {})]
+            + [("apply_patch", patch) for patch in one_at_a_time[:3]]
+            + [("commit_edit", {}), ("apply_patch", one_at_a_time[3]), ("commit_edit", {})]
+        )
+
+        def single(messages, _tools):
+            name, args = next(calls)
+            return tool_message(name, args, f"call_{len(messages)}")
+
+        grade = grade_episode(episode, play_episode(episode, single))
+        self.assertTrue(grade["success"])
+        self.assertEqual(grade["tool_counts"], {"inspect_scene": 1, "apply_patch": 4, "commit_edit": 2})
+
+        missed = [episode["edits"][0][:2], episode["edits"][1]]
+        grade = grade_episode(episode, play_episode(episode, scripted_policy(missed)))
+        self.assertEqual(grade["requested_edits"], [True, True, False, True])
+        self.assertFalse(grade["success"])
 
 
 if __name__ == "__main__":
