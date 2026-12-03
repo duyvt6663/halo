@@ -178,6 +178,9 @@ ignore = [
 "tests/**" = ["E402", "T20", "E741", "B007", "B023", "SIM117"]
 # Scripts are CLIs — prints are the interface.
 "scripts/**" = ["T20"]
+# Modal launchers for the sketch task are CLIs too, and their remote functions import packages that exist
+# only inside the Halo image, so those imports stay in the function body.
+"competition/sketch/infra/**" = ["T20", "PLC0415"]
 # Build-time image checks: printing each result is their interface.
 "docker/**/verify_*.py" = ["T20"]
 # Build-time config-parity gate + its fixture generator: printed results are the interface.
