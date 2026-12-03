@@ -220,7 +220,12 @@ def _adapter(run: str) -> Path | None:
 
 @app.function(image=serve_image, gpu="H100", volumes={"/mnt/halo": volume}, timeout=2 * 3600, **ONCE)
 def evaluate(
-    run: str = "", seeds: str = "0,1,2", count: int = 200, temperature: float = 0.7, top_p: float = 0.8
+    run: str = "",
+    seeds: str = "0,1,2",
+    count: int = 200,
+    temperature: float = 0.7,
+    top_p: float = 0.8,
+    models: str = "base,adapter",
 ) -> dict:
     import subprocess
     import sys
@@ -317,7 +322,13 @@ def evaluate(
 
 @app.local_entrypoint()
 def main(
-    stage: str, run: str = "", seeds: str = "0,1,2", count: int = 200, per_design: int = 2, epochs: float = 1.0
+    stage: str,
+    run: str = "",
+    seeds: str = "0,1,2",
+    count: int = 200,
+    per_design: int = 2,
+    epochs: float = 1.0,
+    models: str = "base,adapter",
 ) -> None:
     if stage == "prepare":
         print(json.dumps(prepare.remote(per_design=per_design, eval_count=count), indent=1))
