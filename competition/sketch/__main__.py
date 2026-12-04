@@ -122,7 +122,8 @@ def showcase(args: argparse.Namespace) -> None:
             "Our adapter",
             "reference result until the adapter runs",
         )
-    args.out.write_text(render_demo(episode, _replay(episode, base), other, title, sub, args.note), encoding="utf-8")
+    page = render_demo(episode, _replay(episode, base), other, title, sub, args.note, base_title=args.base_title)
+    args.out.write_text(page, encoding="utf-8")
 
 
 def score_endpoint(args: argparse.Namespace) -> None:
@@ -224,6 +225,7 @@ def main() -> None:
     command.add_argument("--base", type=Path, required=True, help="the base model's eval-*.jsonl")
     command.add_argument("--adapter", type=Path, help="the adapter's eval-*.jsonl")
     command.add_argument("--adapter-note", default="LoRA SFT, recorded run")
+    command.add_argument("--base-title", default="Base Qwen3-VL-4B", help="the base panel's title")
     command.add_argument("--note", default="Drawn from recorded runs on Crello's test split.")
     command.add_argument("--out", type=Path, required=True)
     command.set_defaults(action=showcase)
