@@ -66,6 +66,8 @@ INSTRUCTIONS = (
     "Make this doodle a real graphic.",
     "Add the object I sketched, in the design's style.",
 )
+SOLID_INSTRUCTIONS = ("Add what I drew as a solid, filled icon.", "Make my sketch a filled shape.")
+OUTLINE_INSTRUCTIONS = ("Add what I drew as an outline icon.", "Turn my sketch into a line icon.")
 SHAPES = ("path", "circle", "rect", "line", "polyline", "polygon", "ellipse")
 GEOMETRY = {
     "path": ("d",),
@@ -77,10 +79,48 @@ GEOMETRY = {
     "ellipse": ("cx", "cy", "rx", "ry"),
 }
 MAX_BODY_CHARS = 1100  # icons with longer geometry are left out: about 400 tokens of SVG at most
-TEST_SHARE = 8  # percent of icon name families held out for the test split
+TEST_SHARE = 16  # percent of small icon groups held out for the test split (about 8% of icons)
 SHAPE_F1_PASS = 0.85
+# Rendered at 128 px, the 90th percentile of each inked pixel's distance to blank: Tabler outline icons reach at most
+# 6.0 (p95), filled ones start at 10.3 (p5), so 8 separates them (calibrated 5 December on 500 icons).
+FILL_THICKNESS = 8.0
 COLOR_DELTA_PASS = 25.0  # CIE76 distance in Lab
 BOX_IOU_PASS = 0.5
+
+
+MAX_SVG_CHARS = 4000
+MAX_SVG_ELEMENTS = 64
+ALLOWED_TAGS = frozenset({"svg", "path", "circle", "rect", "line", "polyline", "polygon", "ellipse", "g"})
+ALLOWED_ATTRS = frozenset({
+    "xmlns", "viewBox", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "d", "cx", "cy", "r",
+    "x", "y", "width", "height", "rx", "ry", "x1", "y1", "x2", "y2", "points", "fill-rule", "opacity",
+})  # fmt: skip
+
+
+def validate_svg(svg_text: object) -> str | None:
+    """None when the SVG is a plain vector icon on the 24-unit grid this task uses, else why not. Checked before any
+    render: no text, scripts, external references, CSS or foreign content."""
+    if not isinstance(svg_text, str) or not svg_text.strip():
+        return "svg must be a non-empty string"
+    if len(svg_text) > MAX_SVG_CHARS:
+        return f"svg is longer than {MAX_SVG_CHARS} characters"
+    text = svg_text.strip()
+    if not text.startswith("<svg") or not text.endswith("</svg>"):
+        return "svg must be one <svg> element"
+    if 'viewBox="0 0 24 24"' not in text[: text.find(">") + 1]:
+        return 'use viewBox="0 0 24 24"'
+    if re.search(r"<!|<\?|&|url\(|style|href|script|on[a-z]+=", text, re.IGNORECASE):
+        return "no comments, entities, CSS, links or scripts"
+    tags = re.findall(r"<\s*/?\s*([a-zA-Z:]+)", text)
+    bad = sorted({t for t in tags if t not in ALLOWED_TAGS})
+    if bad:
+        return "unsupported elements: " + ", ".join(bad[:4])
+    if sum(1 for t in re.findall(r"<\s*([a-zA-Z]+)", text) if t != "svg") > MAX_SVG_ELEMENTS:
+        return f"more than {MAX_SVG_ELEMENTS} elements"
+    attrs = sorted({a for a in re.findall(r"\s([a-zA-Z:-]+)=", text) if a not in ALLOWED_ATTRS})
+    if attrs:
+        return "unsupported attributes: " + ", ".join(attrs[:4])
+    return None
 
 
 @dataclass(frozen=True)
@@ -96,7 +136,61 @@ def _family(name: str) -> str:
 
 
 def split_of(name: str) -> str:
+    """The split of a name family alone; assign_splits also joins look-alike shapes across families."""
     return "test" if zlib.crc32(_family(name).encode()) % 100 < TEST_SHARE else "train"
+
+
+def _fingerprint(icon: "Icon") -> int:
+    """A 64-bit difference hash of the icon's rendered ink, normalised for position and scale."""
+    import numpy as np  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    mask = _mask(target_svg(icon, "#000000"), 96)
+    if mask is None or not mask.any():
+        return 0
+    small = np.asarray(Image.fromarray(_normalised(mask, 64).astype(np.uint8) * 255).resize((9, 8))).astype(int)
+    bits = (small[:, 1:] > small[:, :-1]).flatten()
+    return int("".join("1" if b else "0" for b in bits), 2)
+
+
+MAX_TEST_GROUP = 40  # larger groups (circle-*, square-*, device-*) always train, so the test split stays about 8%
+
+
+def assign_splits(icons: list["Icon"], near: int = 1) -> dict[str, str]:
+    """Train or test for each icon name: names in one family, the outline and filled versions of a name, and shapes
+    whose fingerprints differ in at most near bits all land in the same group, and a group is wholly train or test
+    (the track checks near-duplicates). Test groups are drawn by hash among groups of at most MAX_TEST_GROUP icons."""
+    names = sorted({i.name for i in icons})
+    parent = {n: n for n in names}
+
+    def find(n: str) -> str:
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    def join(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    by_family: dict[str, str] = {}
+    for n in names:
+        join(n, by_family.setdefault(_family(n), n))
+    prints = [(_fingerprint(i), i.name) for i in icons]
+    for k, (fa, na) in enumerate(prints):
+        for fb, nb in prints[k + 1 :]:
+            if fa and fb and bin(fa ^ fb).count("1") <= near:
+                join(na, nb)
+    sizes: dict[str, int] = {}
+    for icon in icons:
+        sizes[find(icon.name)] = sizes.get(find(icon.name), 0) + 1
+
+    def split(root: str) -> str:
+        small = sizes.get(root, 0) <= MAX_TEST_GROUP
+        return "test" if small and zlib.crc32(root.encode()) % 100 < TEST_SHARE else "train"
+
+    return {n: split(find(n)) for n in names}
 
 
 def _attrs(tag: str, text: str) -> dict:
@@ -251,18 +345,18 @@ def _place(scene: dict, image, rng: Random) -> tuple[int, int, int, int]:
     return best
 
 
-def _hatch(mask, box, rng: Random) -> list[list[tuple[float, float]]]:
-    """Diagonal shading lines inside a filled icon's ink, in image pixels."""
-    x, y, side, _ = box
+def _hatch(mask, rng: Random) -> list[list[tuple[float, float]]]:
+    """Diagonal shading lines inside a filled icon's ink, in grid units (mask covers the 24-unit grid)."""
     size = mask.shape[0]
-    gap = max(3, int(size * rng.uniform(0.06, 0.09)))
+    gap = max(3, int(size * rng.uniform(0.06, 0.1)))
+    unit = 24 / size
     lines = []
     for offset in range(-size, size, gap):
         run = []
         for i in range(size):
             j = i + offset
             if 0 <= j < size and mask[j, i]:
-                run.append((x + side * i / size, y + side * j / size))
+                run.append((i * unit, j * unit))
             elif run:
                 if len(run) > 2:
                     lines.append(run)
@@ -272,7 +366,7 @@ def _hatch(mask, box, rng: Random) -> list[list[tuple[float, float]]]:
     return lines
 
 
-def draw_sketch(image, icon: Icon, box: tuple[int, int, int, int], rng: Random) -> None:
+def draw_sketch(image, icon: Icon, box: tuple[int, int, int, int], rng: Random, hatch: bool = True) -> None:
     """Draw the icon as a wobbly pen sketch filling box, with a small random rotation, stretch and shear."""
     from PIL import ImageDraw  # noqa: PLC0415
 
@@ -294,11 +388,12 @@ def draw_sketch(image, icon: Icon, box: tuple[int, int, int, int], rng: Random) 
             continue
         points = strokes._wobble([to_px(*p) for p in line], rng, width * 0.35)  # noqa: SLF001
         strokes._stroke(draw, points, color, width, rng)  # noqa: SLF001
-    if icon.style == "fill":
+    if icon.style == "fill" and hatch:
         mask = _mask(target_svg(icon, "#000000"), 64)
         if mask is not None:
-            for line in _hatch(mask, (x + side * 0.05, y + side * 0.05, side * 0.9, side * 0.9), rng):
-                strokes._stroke(draw, strokes._wobble(line, rng, width * 0.3), color, max(2, width - 1), rng)  # noqa: SLF001
+            for line in _hatch(mask, rng):
+                points = strokes._wobble([to_px(*p) for p in line], rng, width * 0.3)  # noqa: SLF001
+                strokes._stroke(draw, points, color, max(2, width - 1), rng)  # noqa: SLF001
 
 
 def build_svg_episode(design: dict, icon: Icon, index: int, seed: int) -> dict:
@@ -307,13 +402,21 @@ def build_svg_episode(design: dict, icon: Icon, index: int, seed: int) -> dict:
     box = _place(design, base, rng)
     color = accent_color(base, box)
     image = base.copy()
-    draw_sketch(image, icon, box, rng)
+    # Shading inside the sketch asks for a filled icon; a sixth of filled requests say "filled" in words instead.
+    hatch = icon.style != "fill" or rng.random() >= 1 / 6
+    draw_sketch(image, icon, box, rng, hatch=hatch)
+    if icon.style == "fill" and not hatch:
+        instruction = rng.choice(SOLID_INSTRUCTIONS)
+    elif icon.style == "line" and rng.random() < 0.1:
+        instruction = rng.choice(OUTLINE_INSTRUCTIONS)
+    else:
+        instruction = rng.choice(INSTRUCTIONS)
     return {
         "id": f"svg-{design['id']}-{index}",
         "design": design["id"],
         "scene": design,
         "image": image,
-        "instruction": rng.choice(INSTRUCTIONS),
+        "instruction": instruction,
         "edits": [
             {
                 "op": "add_object",
@@ -340,7 +443,7 @@ def user_message(episode: dict) -> dict:
 def play(episode: dict, policy, max_calls: int = 4) -> dict:
     """inspect_scene reads the layers; add_object records the object; a reply ends the request."""
     messages = [{"role": "system", "content": SVG_SYSTEM_PROMPT}, user_message(episode)]
-    objects, calls, errors = [], 0, 0
+    objects, calls, errors, inspected = [], 0, 0, False
     for _ in range(max_calls):
         message = policy(messages, SVG_TOOLS)
         messages.append(message)
@@ -356,9 +459,32 @@ def play(episode: dict, policy, max_calls: int = 4) -> dict:
                     raise ValueError("Make one tool call per message.")
                 if name == "inspect_scene":
                     observation = inspect_scene(episode["scene"])
+                    inspected = True
                 elif name == "add_object":
+                    if not inspected:
+                        raise ValueError("Call inspect_scene first.")
+                    if objects:
+                        raise ValueError("Add one object per request.")
                     if not isinstance(arguments, dict) or set(arguments) != {"x", "y", "width", "height", "svg"}:
                         raise ValueError("Pass x, y, width, height and svg.")
+                    box = [arguments[k] for k in ("x", "y", "width", "height")]
+                    scene = episode["scene"]
+                    if (
+                        not all(isinstance(v, int) and not isinstance(v, bool) for v in box)
+                        or box[2] <= 0
+                        or box[3] <= 0
+                    ):
+                        raise ValueError("x, y, width and height must be integers, with a positive size.")
+                    if (
+                        box[0] < 0
+                        or box[1] < 0
+                        or box[0] + box[2] > scene["width"]
+                        or box[1] + box[3] > scene["height"]
+                    ):
+                        raise ValueError("The box must lie inside the canvas.")
+                    problem = validate_svg(arguments["svg"])
+                    if problem:
+                        raise ValueError(problem)
                     objects.append(arguments)
                     observation = {"ok": True}
                 else:
@@ -386,6 +512,42 @@ def _lab(hex_color: str) -> tuple[float, float, float]:
         return t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
 
     return 116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))
+
+
+def _render_rgba(svg_text: str, size: int = 128):
+    import numpy as np  # noqa: PLC0415
+    import resvg_py  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    try:
+        png = resvg_py.svg_to_bytes(svg_string=svg_text, width=size, height=size)
+        return np.asarray(Image.open(io.BytesIO(bytes(png))).convert("RGBA").resize((size, size)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def visible_color(svg_text: str) -> str | None:
+    """The ink-weighted mean colour of the rendered SVG (what a viewer sees), or None if nothing renders."""
+    rgba = _render_rgba(svg_text)
+    if rgba is None:
+        return None
+    alpha = rgba[:, :, 3].astype(float) / 255
+    if alpha.sum() < 1:
+        return None
+    rgb = [(rgba[:, :, k] * alpha).sum() / alpha.sum() for k in range(3)]
+    return "#{:02x}{:02x}{:02x}".format(*(int(round(v)) for v in rgb))
+
+
+def visible_style(svg_text: str) -> str | None:
+    """'fill' when the rendered ink is thick (solid shapes), 'line' when it is a thin stroke; None if nothing renders."""
+    import numpy as np  # noqa: PLC0415
+    from scipy.ndimage import distance_transform_edt  # noqa: PLC0415
+
+    mask = _mask(svg_text, 128)
+    if mask is None or not mask.any():
+        return None
+    thickness = float(np.percentile(distance_transform_edt(mask)[mask], 90))
+    return "fill" if thickness >= FILL_THICKNESS else "line"
 
 
 def _colors(svg_text: str) -> list[str]:
@@ -460,11 +622,11 @@ def grade(episode: dict, objects: list[dict]) -> dict:
         result["box_iou"] = round(_iou(box, want["box"]), 4)
     except (KeyError, TypeError, ValueError):
         pass
-    colors = _colors(svg_text)
-    if colors:
-        target = _lab(want["color"])
-        result["color_delta"] = round(min(math.dist(_lab(c), target) for c in colors), 2)
-    result["style_ok"] = _style(svg_text) == want["style"]
+    if result["valid"]:
+        seen = visible_color(svg_text)
+        if seen:
+            result["color_delta"] = round(math.dist(_lab(seen), _lab(want["color"])), 2)
+        result["style_ok"] = visible_style(svg_text) == want["style"]
     result["success"] = bool(
         result["valid"] and result["box_iou"] >= BOX_IOU_PASS and f1 >= SHAPE_F1_PASS and result["style_ok"]
         and result["color_delta"] is not None and result["color_delta"] <= COLOR_DELTA_PASS
