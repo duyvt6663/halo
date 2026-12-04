@@ -114,3 +114,7 @@ keys/
 
 # Halo Competition: raw agent sessions stay out of git; the manifest says where the redacted archive goes
 /trajectories/
+
+# The sketch entry's data and eval outputs (on Hugging Face and Modal, not in git)
+competition/sketch/data/
+outputs/

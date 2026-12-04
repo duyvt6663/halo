@@ -5,38 +5,46 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: ft-hf
-- Model: Qwen/Qwen3-4B-Instruct-2507
+- Track: ft-meta
+- Model: meta-models/Muse-Glimmer-30B (revision 1297fd7dfeac4598948a5d15886968435c81c2b7)
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Best-use tracks: modal, lovable
+- Team lead: @duyvt6663
+- Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We LoRA-trained Muse Glimmer 30B with Halo's SFT trainer to carry out edit marks drawn freehand on a poster. An arrow moves a layer, a box resizes it, a cross removes it and a two-headed arrow swaps two layers. The model looks at the marked poster, calls `inspect_scene` to read the layer list, then calls `apply_patches` with the edits. The training rows come from Crello designs with synthetic strokes (`competition/sketch/build_data.py`, deterministic). The recipe is `competition/sketch/configs/muse-glimmer-30b-sketch-lora.yaml` (LoRA r64, 780 steps, one B200). Prompted, the base model reads the marks poorly and often runs out of tokens while reasoning. The adapter does the task in two tool calls with about 150 generated tokens.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Strict pass rate on 200 held-out requests over Crello test designs: **19.8%** for the prompted base, **83.8%** for the adapter. These are means of eval seeds 0, 1 and 2; the training seed is 42. The adapter passed 167, 171, 165 of 200. Measured on one B200 with vLLM 0.32.0 from the Halo image: temperature 0.7, top-p 0.8, at most 2048 generated tokens per turn, 32 requests at a time. A request passes only if every marked edit lands within tolerance (position 3% of the long side, size 12%) and no unmarked layer changes.
+
+- Move accuracy: 5.9% → 89.5%
+- Resize accuracy: 9.5% → 79.2%
+- Remove accuracy: 73.9% → 100%
+- Swap accuracy: 20.4% → 77.4%
+- Unmarked layers left alone, runs of 200: 186 → 192
+- Generated tokens per request: 2063.9 → 149.9
+- General skills, slowdown: MMLU-Pro 82.0% → 69.7% and MMStar 74.0% → 66.0%, 300 items each
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+bash competition/sketch/eval.sh --adapter obello-duy/halo-sketch-muse-glimmer-30b-lora --seed 0
+# the base model: the same command without --adapter
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+One GPU with at least 80 GB; measured on a B200. About 15 minutes from an empty cache, the model download included. Training: `bash competition/sketch/get_data.sh && python scripts/training/sft.py competition/sketch/configs/muse-glimmer-30b-sketch-lora.yaml`, 55 minutes on one B200.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+The Crello designs (https://huggingface.co/datasets/cyberagent/crello, CDLA-Permissive-2.0).
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The adapter loses general skills: MMLU-Pro falls from 82.0% to 69.7% and MMStar from 74.0% to 66.0%, on 300 items each. The next training round mixes the base model's own answers on general prompts into the rows. The strokes are synthetic; requests drawn by people are not tested yet. It covers single-poster edits with four gestures.
 
 ## Acknowledgment
 

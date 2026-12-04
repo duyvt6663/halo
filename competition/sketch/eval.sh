@@ -7,7 +7,7 @@
 #   bash competition/sketch/eval.sh --adapter <dir or HF repo> --seed 1
 #
 # Options: --model (default meta-models/Muse-Glimmer-30B), --revision, --adapter, --seed (default 0),
-# --episodes (default competition/sketch/data/eval.jsonl; bash competition/sketch/get_data.sh downloads it),
+# --episodes (default competition/sketch/data/eval.jsonl, downloaded by competition/sketch/get_data.sh when missing),
 # --count (default 200), --out (default outputs/sketch-eval). The last line printed is the result as JSON.
 set -euo pipefail
 
@@ -31,6 +31,9 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
+if [ ! -f "$EPISODES" ] && [ "$EPISODES" = "competition/sketch/data/eval.jsonl" ]; then
+  bash competition/sketch/get_data.sh
+fi
 [ -f "$EPISODES" ] || { echo "no $EPISODES: run bash competition/sketch/get_data.sh first" >&2; exit 2; }
 mkdir -p "$OUT"
 
