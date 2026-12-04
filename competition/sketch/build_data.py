@@ -31,7 +31,7 @@ def to_muse(row: dict) -> dict:
     return {**row, "messages": json.dumps(messages)}
 
 
-def _shard(shard: int, per_design: int, seed: int) -> list[str]:
+def _shard(shard: int, per_design: int, seed: int, version: int = 1) -> list[str]:
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
     from .crello import iter_designs  # noqa: PLC0415
@@ -41,7 +41,7 @@ def _shard(shard: int, per_design: int, seed: int) -> list[str]:
     lines = []
     for design in iter_designs(path):
         for index in range(per_design):
-            episode = build_episode(design, index, seed)
+            episode = build_episode(design, index, seed, version=version)
             if episode is not None:
                 lines.append(json.dumps(training_row(episode)) + "\n")
     return lines
@@ -61,7 +61,10 @@ def main() -> None:
     parser.add_argument("--per-design", type=int, default=3)
     parser.add_argument("--eval-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--version", type=int, default=1, choices=(1, 2),
+                        help="generator version of the training rows; the test episodes are always generator v1")  # fmt: skip
     args = parser.parse_args()
+    suffix = "" if args.version == 1 else f"-v{args.version}"
     args.out.mkdir(parents=True, exist_ok=True)
 
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
@@ -70,11 +73,11 @@ def main() -> None:
     from .tasks import build_episode, eval_record  # noqa: PLC0415
 
     with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
-        parts = list(pool.map(_shard, TRAIN_SHARDS, [args.per_design] * len(TRAIN_SHARDS),
-                              [args.seed] * len(TRAIN_SHARDS)))  # fmt: skip
+        n = len(TRAIN_SHARDS)
+        parts = list(pool.map(_shard, TRAIN_SHARDS, [args.per_design] * n, [args.seed] * n, [args.version] * n))
     rows = 0
-    with (args.out / "train.jsonl").open("w", encoding="utf-8") as plain, \
-            (args.out / "train-muse.jsonl").open("w", encoding="utf-8") as muse:  # fmt: skip
+    plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
+    with plain_path.open("w", encoding="utf-8") as plain, muse_path.open("w", encoding="utf-8") as muse:
         for lines in parts:
             for line in lines:
                 plain.write(line)
@@ -95,7 +98,7 @@ def main() -> None:
             if made >= args.eval_count:
                 break
     report = {"train_rows": rows, "eval_episodes": made}
-    report.update({name: _sha(args.out / name) for name in ("train.jsonl", "train-muse.jsonl", "eval.jsonl")})
+    report.update({p.name: _sha(p) for p in (plain_path, muse_path, args.out / "eval.jsonl")})
     sys.stdout.write(json.dumps(report) + "\n")
 
 

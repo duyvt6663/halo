@@ -76,3 +76,20 @@ class SketchTaskTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_generator_v2_plans_name_the_drawn_points_and_the_reference_still_passes():
+    seen = set()
+    for index in range(40):
+        episode = build_episode(_design(), index, 42, version=2)
+        if episode is None:
+            continue
+        played = play(episode, planned_policy(episode))
+        assert grade(episode, played["scene"])["success"]
+        plan = next(m["content"] for m in played["messages"] if m["role"] == "assistant" and m.get("tool_calls")
+                    and m["tool_calls"][0]["function"]["name"] == "apply_patches")  # fmt: skip
+        for op in episode["edits"]:
+            seen.add(op["op"])
+            if op["op"] in ("move", "resize", "swap"):
+                assert " from (" in plan and ") to (" in plan
+    assert {"move", "resize"} <= seen

@@ -126,15 +126,89 @@ def build() -> dict:
     return report
 
 
-@app.function(image=train_image, gpu=GPU, volumes={"/mnt/halo": volume}, timeout=3 * 3600, **ONCE)
-def train(run: str) -> dict:
+@app.function(image=train_image, cpu=12, memory=49152, volumes={"/mnt/halo": volume}, timeout=90 * 60, **ONCE)
+def build2() -> dict:
+    """Generator v2 training rows (E17) into competition/sketch/data; the test episodes must come out unchanged."""
+    import hashlib
+    import shutil
+
+    out = Path("/tmp/v2")
+    proc = subprocess.run(["python", "-m", "competition.sketch.build_data", "--version", "2", "--out", str(out)],
+                          cwd="/workspace", capture_output=True, text=True)  # fmt: skip
+    if proc.returncode:
+        return {"error": proc.stderr[-3000:]}
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    used = hashlib.sha256((SUBMIT / "data/eval.jsonl").read_bytes()).hexdigest()
+    report["eval_unchanged"] = report["eval.jsonl"] == used
+    for name in ("train-v2.jsonl", "train-muse-v2.jsonl"):
+        shutil.copy(out / name, SUBMIT / "data" / name)
+    volume.commit()
+    return report
+
+
+@app.function(image=serve_image, gpu=GPU, volumes={"/mnt/halo": volume}, timeout=3 * 3600, **ONCE)
+def replay() -> dict:
+    """The base model's own reasoned answers on general prompts (competition/sketch/replay.py)."""
+    import urllib.request
+
+    out = _link("replay")
+    command = [
+        "vllm", "serve", "meta-models/Muse-Glimmer-30B", "--revision", "1297fd7dfeac4598948a5d15886968435c81c2b7",
+        "--max-model-len", "8192", "--max-num-seqs", "96", "--limit-mm-per-prompt", '{"image": 1, "video": 0}',
+        "--chat-template", "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+        "--reasoning-parser", "muse_glimmer", "--port", "8000",
+    ]  # fmt: skip
+    server = subprocess.Popen(command, cwd="/workspace", stdout=(out / "vllm-replay.log").open("w"),
+                              stderr=subprocess.STDOUT)  # fmt: skip
+    for _ in range(240):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5)  # noqa: S310
+            break
+        except OSError:
+            if server.poll() is not None:
+                raise RuntimeError((out / "vllm-replay.log").read_text()[-3000:]) from None
+            time.sleep(5)
+    try:
+        proc = subprocess.run(
+            ["python3", "-m", "competition.sketch.replay", "--base-url", "http://127.0.0.1:8000/v1",
+             "--model", "meta-models/Muse-Glimmer-30B", "--out", str(SUBMIT / "data/replay.jsonl")],
+            cwd="/workspace", capture_output=True, text=True,
+        )  # fmt: skip
+        report = (
+            json.loads(proc.stdout.strip().splitlines()[-1])
+            if proc.returncode == 0
+            else {"error": proc.stderr[-3000:]}
+        )
+    finally:
+        server.terminate()
+        volume.commit()
+    return report
+
+
+@app.function(image=train_image, cpu=4, memory=32768, volumes={"/mnt/halo": volume}, timeout=30 * 60, **ONCE)
+def mix(seed: int = 42) -> dict:
+    """train-v2-mix.jsonl: the v2 sketch rows and the replay rows, shuffled with a fixed seed."""
+    import random
+
+    data = SUBMIT / "data"
+    sketch = (data / "train-muse-v2.jsonl").read_text(encoding="utf-8").splitlines()
+    general = (data / "replay.jsonl").read_text(encoding="utf-8").splitlines()
+    rows = sketch + general
+    random.Random(seed).shuffle(rows)
+    (data / "train-v2-mix.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    volume.commit()
+    return {"sketch": len(sketch), "general": len(general), "rows": len(rows), "steps_at_8": -(-len(rows) // 8)}
+
+
+@app.function(image=train_image, gpu=GPU, volumes={"/mnt/halo": volume}, timeout=4 * 3600, **ONCE)
+def train(run: str, recipe: str = RECIPE) -> dict:
     out = _link(run)
-    if (out / "sketch-muse-glimmer-30b-lora").exists():
+    if any(out.glob("sketch-muse-glimmer-30b-*")):
         raise SystemExit(f"{out} already holds a model; pick a new --run")
     commit = Path("/workspace/.halo-commit").read_text().strip() if Path("/workspace/.halo-commit").exists() else ""
     stop = _commit_every(300)
     started = time.time()
-    code = _run(["python", "scripts/training/sft.py", RECIPE], out / "train.log")
+    code = _run(["python", "scripts/training/sft.py", recipe], out / "train.log")
     stop.set()
     report = {"run": run, "returncode": code, "minutes": round((time.time() - started) / 60, 1), "commit": commit}
     (out / "train.json").write_text(json.dumps(report, indent=1))
@@ -143,10 +217,10 @@ def train(run: str) -> dict:
 
 
 def _adapter(run: str) -> Path:
-    model = SUBMIT / "runs" / run / "sketch-muse-glimmer-30b-lora"
-    checkpoints = sorted(model.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
+    checkpoints = sorted((SUBMIT / "runs" / run).glob("sketch-muse-glimmer-30b-*/checkpoint-*"),
+                         key=lambda p: int(p.name.split("-")[1]))  # fmt: skip
     if not checkpoints:
-        raise SystemExit(f"no checkpoint under {model}")
+        raise SystemExit(f"no checkpoint under {SUBMIT / 'runs' / run}")
     return checkpoints[-1]
 
 
@@ -206,16 +280,30 @@ def general(run: str, count: int = 300, adapter_dir: str = "") -> dict:
 
 
 @app.local_entrypoint()
-def main(stage: str, run: str = "v1", seed: int = 0, base: bool = False, count: int = 300, adapter_dir: str = ""):
+def main(
+    stage: str,
+    run: str = "v1",
+    seed: int = 0,
+    base: bool = False,
+    count: int = 300,
+    adapter_dir: str = "",
+    recipe: str = "",
+):
     if stage == "data":
         print(json.dumps(data.remote(), indent=1))
     elif stage == "build":
         print(json.dumps(build.remote(), indent=1))
+    elif stage == "build2":
+        print(json.dumps(build2.remote(), indent=1))
+    elif stage == "replay":
+        print(json.dumps(replay.remote(), indent=1))
+    elif stage == "mix":
+        print(json.dumps(mix.remote(), indent=1))
     elif stage == "train":
-        print(json.dumps(train.remote(run), indent=1))
+        print(json.dumps(train.remote(run, recipe=recipe or RECIPE), indent=1))
     elif stage == "evaluate":
         print(evaluate.remote(run, seed=seed, base=base, adapter_dir=adapter_dir))
     elif stage == "general":
         print(json.dumps(general.remote(run, count=count, adapter_dir=adapter_dir), indent=1))
     else:
-        raise SystemExit("stage must be data, build, train, evaluate or general")
+        raise SystemExit("stage must be data, build, build2, replay, mix, train, evaluate or general")
