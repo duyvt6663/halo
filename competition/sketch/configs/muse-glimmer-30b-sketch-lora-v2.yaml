@@ -1,0 +1,47 @@
+# SFT v2 (E17) of Muse Glimmer 30B on freehand sketch edits (White Circle Halo Competition, ft-meta): generator v2
+# sketch rows (tighter boxes, more swaps and multi-gesture requests, plans naming each gesture's drawn points) mixed with
+# the base model's own reasoned answers on general prompts (competition/sketch/replay.py), 8078 rows in all.
+# Run from the root of this checkout inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 (or :hopper-1.3.0),
+# with the checkout mounted at /workspace:
+#   python scripts/training/sft.py competition/sketch/configs/muse-glimmer-30b-sketch-lora-v2.yaml
+# One B200: about 70 minutes for 1010 steps.
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+bf16: true
+dataset: competition/sketch/data/train-v2-mix.jsonl
+conversation_field: messages
+tools_field: tools
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+assistant_message_template: <|start|>assistant
+train_on_completions_only: true
+max_length: 4096
+packing: false
+padding_free: false
+remove_unused_columns: false
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: .*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 4
+max_steps: 1010
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-4
+lr_scheduler_type: cosine
+warmup_steps: 101
+seed: 42
+dataloader_num_workers: 4
+enable_efficiency_metrics: true
+output_dir: outputs/sketch-muse-glimmer-30b-lora-v2
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 100
+save_total_limit: 2
+save_only_model: true
+logging_steps: 5
+logging_first_step: true
+report_to: none
