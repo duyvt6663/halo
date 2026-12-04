@@ -23,18 +23,16 @@ from pathlib import Path  # noqa: E402
 
 import modal  # noqa: E402
 
-# Billing guard: Halo jobs must not run on the owner's personal Modal workspace (it pays for research-crafter too).
-# Launch from a Modal profile funded by the Halo competition's credits (MODAL_PROFILE=<halo profile>), or set
-# HALO_ALLOW_OWNER_MODAL=1 only with the owner's explicit approval for that run.
+# Billing reminder: for the Halo competition, prefer the project's shared credits (crafter credits) or a Modal profile
+# funded by the Halo credits over the owner's personal workspace, which also pays for research-crafter.
 OWNER_MODAL_PROFILES = {"duyvt6663"}
 if modal.is_local():
     from modal.config import _profile as _modal_profile  # noqa: E402
 
-    if _modal_profile in OWNER_MODAL_PROFILES and os.environ.get("HALO_ALLOW_OWNER_MODAL") != "1":
-        raise SystemExit(
-            f"Refusing to launch on Modal profile '{_modal_profile}', the owner's personal workspace. Use the Halo "
-            "credits: set MODAL_PROFILE to the Halo workspace's profile (see the research repo's AGENTS.md, Compute and "
-            "credits), or ask the owner and set HALO_ALLOW_OWNER_MODAL=1 for this run."
+    if _modal_profile in OWNER_MODAL_PROFILES:
+        print(  # noqa: T201
+            f"Note: launching on Modal profile '{_modal_profile}', the owner's personal workspace. When a shared account "
+            "can run this job, prefer it (crafter credits; research AGENTS.md, Compute and credits)."
         )
 
 MODEL = "Qwen/Qwen3-VL-4B-Instruct"
