@@ -26,7 +26,8 @@ SVG_SYSTEM_PROMPT = (
     "You edit a layered design from the user's freehand sketch. The image shows the design with pen strokes on top. "
     "A rough drawing of an object in the design asks for a new object there: call inspect_scene, then add_object "
     "with the box the drawing covers, in image pixels, and SVG code for a clean icon of that object. Write the icon on "
-    'a 24 by 24 grid (viewBox="0 0 24 24") in the design\'s accent colour: an outline icon (fill="none", stroke '
+    'a 24 by 24 grid (viewBox="0 0 24 24") in the first colour of the design\'s palette (from inspect_scene) that '
+    'stands out where it goes: an outline icon (fill="none", stroke '
     "width 2, round caps and joins) for an outline drawing, a filled icon when the drawing is shaded inside. Then "
     "reply in one short sentence. Change nothing else."
 )
@@ -401,6 +402,7 @@ def build_svg_episode(design: dict, icon: Icon, index: int, seed: int) -> dict:
     base = compose(design).convert("RGB")
     box = _place(design, base, rng)
     color = accent_color(base, box)
+    palette = ["#{:02x}{:02x}{:02x}".format(*rgb) for rgb in accent_color_options(base)[:6]]
     image = base.copy()
     # Shading inside the sketch asks for a filled icon; a sixth of filled requests say "filled" in words instead.
     hatch = icon.style != "fill" or rng.random() >= 1 / 6
@@ -415,6 +417,7 @@ def build_svg_episode(design: dict, icon: Icon, index: int, seed: int) -> dict:
         "id": f"svg-{design['id']}-{index}",
         "design": design["id"],
         "scene": design,
+        "palette": palette,
         "image": image,
         "instruction": instruction,
         "edits": [
@@ -458,7 +461,9 @@ def play(episode: dict, policy, max_calls: int = 4) -> dict:
                 if len(tool_calls) > 1:
                     raise ValueError("Make one tool call per message.")
                 if name == "inspect_scene":
-                    observation = inspect_scene(episode["scene"])
+                    # The design's main colours, most saturated first: the object takes the first one that stands
+                    # out where it goes.
+                    observation = {**inspect_scene(episode["scene"]), "palette": episode.get("palette", [])}
                     inspected = True
                 elif name == "add_object":
                     if not inspected:
@@ -665,7 +670,7 @@ def eval_record(episode: dict) -> dict:
     scene = {**episode["scene"], "layers": [{k: v for k, v in layer.items() if k != "image"}
                                             for layer in episode["scene"]["layers"]]}  # fmt: skip
     return {"id": episode["id"], "instruction": episode["instruction"], "image_url": image_data_url(episode["image"]),
-            "scene": scene, "edits": episode["edits"]}  # fmt: skip
+            "scene": scene, "edits": episode["edits"], "palette": episode.get("palette", [])}  # fmt: skip
 
 
 def training_row(episode: dict, muse: bool = True) -> dict:
