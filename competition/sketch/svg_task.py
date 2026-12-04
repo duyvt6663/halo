@@ -237,6 +237,62 @@ def load_icons(root: Path) -> list[Icon]:
     return icons
 
 
+def _composed_part(rng: Random, filled: bool) -> tuple[str, str]:
+    """One primitive on the 24-unit grid, inside 2..22, and its word for the plan."""
+    kind = rng.choice(("circle", "box", "triangle") if filled else ("circle", "box", "line", "line", "zigzag", "arc"))
+    if kind == "circle":
+        r = rng.randint(3 if filled else 2, 8)
+        cx, cy = rng.randint(2 + r, 22 - r), rng.randint(2 + r, 22 - r)
+        return f'<circle cx="{cx}" cy="{cy}" r="{r}"/>', "circle"
+    if kind == "box":
+        w, h = rng.randint(6 if filled else 4, 18), rng.randint(6 if filled else 4, 18)
+        x, y = rng.randint(2, 22 - w), rng.randint(2, 22 - h)
+        rx = rng.choice((0, 1, 2, 3))
+        return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}"/>', "rounded box" if rx else "box"
+    if kind == "triangle":
+        while True:
+            p = [(rng.randint(2, 22), rng.randint(2, 22)) for _ in range(3)]
+            area = abs((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])) / 2
+            if area >= 30:
+                return '<polygon points="' + " ".join(f"{a},{b}" for a, b in p) + '"/>', "triangle"
+    if kind == "line":
+        while True:
+            x1, y1, x2, y2 = (rng.randint(2, 22) for _ in range(4))
+            if math.hypot(x2 - x1, y2 - y1) >= 5:
+                return f'<path d="M{x1} {y1}L{x2} {y2}"/>', "line"
+    if kind == "zigzag":
+        p = [(rng.randint(2, 22), rng.randint(2, 22)) for _ in range(rng.randint(3, 4))]
+        return '<polyline points="' + " ".join(f"{a},{b}" for a, b in p) + '"/>', "zigzag"
+    r = rng.randint(4, 9)
+    cx, cy = rng.randint(2 + r, 22 - r), rng.randint(2 + r, 22 - r)
+    a0 = rng.uniform(0, 2 * math.pi)
+    a1 = a0 + rng.uniform(0.6, 1.6) * math.pi
+    x1, y1 = round(cx + r * math.cos(a0)), round(cy + r * math.sin(a0))
+    x2, y2 = round(cx + r * math.cos(a1)), round(cy + r * math.sin(a1))
+    large = 1 if a1 - a0 > math.pi else 0
+    return f'<path d="M{x1} {y1}A{r} {r} 0 {large} 1 {x2} {y2}"/>', "arc"
+
+
+NUMBER_WORDS = {2: "two", 3: "three", 4: "four"}
+
+
+def composed_icon(rng: Random) -> Icon:
+    """A random drawing of 1 to 4 primitives in Tabler's style, which no icon set holds: training on these makes the
+    model read the drawn geometry instead of recalling a known icon (SVG v1 drew known icons well, new ones poorly)."""
+    filled = rng.random() < 0.25
+    parts = [_composed_part(rng, filled) for _ in range(rng.randint(1, 3) if filled else rng.randint(1, 4))]
+    counts: dict[str, int] = {}
+    for _, word in parts:
+        counts[word] = counts.get(word, 0) + 1
+    words = [
+        f"{NUMBER_WORDS.get(n, 'an' if w[0] in 'aeiou' else 'a')} {w}{'es' if n > 1 and w.endswith('x') else 's' if n > 1 else ''}"
+        for w, n in counts.items()
+    ]
+    described = words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+    name = "shape-of-" + described.replace(", ", "-").replace(" ", "-")
+    return Icon(name, "composed", "fill" if filled else "line", "".join(p for p, _ in parts))
+
+
 def target_svg(icon: Icon, color: str) -> str:
     if icon.style == "fill":
         head = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="{color}">'

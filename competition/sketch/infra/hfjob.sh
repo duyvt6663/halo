@@ -69,9 +69,11 @@ case "$STAGE" in
     ;;
   svgbuild)
     python3 -m pip install -q svgelements resvg-py scipy
+    # SVG_DATA names the bucket folder (data/svg for v1); SVG_BUILD_ARGS passes builder options.
+    # shellcheck disable=SC2086
     python3 -m competition.sketch.build_svg_data --out /tmp/svgdata --replay "$BUCKET/data/replay.jsonl" \
-      | tee "$OUT/svgbuild.log"
-    mkdir -p "$BUCKET/data/svg" && cp /tmp/svgdata/*.jsonl "$BUCKET/data/svg/"
+      ${SVG_BUILD_ARGS:-} | tee "$OUT/svgbuild.log"
+    mkdir -p "$BUCKET/data/${SVG_DATA:-svg}" && cp /tmp/svgdata/*.jsonl "$BUCKET/data/${SVG_DATA:-svg}/"
     log "svg data copied to the bucket"
     ;;
   svgeval)

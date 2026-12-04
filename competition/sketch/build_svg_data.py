@@ -41,7 +41,7 @@ def fetch_icons(root: Path) -> Path:
     return root
 
 
-def _shard(shard: int, icon_root: str, per_design: int, seed: int) -> list[str]:
+def _shard(shard: int, icon_root: str, per_design: int, seed: int, composed_share: float = 0.0) -> list[str]:
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
     from . import svg_task  # noqa: PLC0415
@@ -55,7 +55,7 @@ def _shard(shard: int, icon_root: str, per_design: int, seed: int) -> list[str]:
     lines = []
     for design in iter_designs(path):
         for index in range(per_design):
-            icon = rng.choice(icons)
+            icon = svg_task.composed_icon(rng) if rng.random() < composed_share else rng.choice(icons)
             try:
                 row = svg_task.training_row(svg_task.build_svg_episode(design, icon, index, seed))
             except ValueError:
@@ -75,6 +75,9 @@ def main() -> None:
     parser.add_argument("--replay", type=Path, default=None, help="general replay rows to mix in")
     parser.add_argument("--per-design", type=int, default=2)
     parser.add_argument("--eval-count", type=int, default=300)
+    parser.add_argument(
+        "--composed-share", type=float, default=0.0, help="share of training rows with composed shapes"
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -87,7 +90,8 @@ def main() -> None:
 
     n = len(TRAIN_SHARDS)
     with ProcessPoolExecutor(n) as pool:
-        parts = list(pool.map(_shard, TRAIN_SHARDS, [str(args.icons)] * n, [args.per_design] * n, [args.seed] * n))
+        parts = list(pool.map(_shard, TRAIN_SHARDS, [str(args.icons)] * n, [args.per_design] * n, [args.seed] * n,
+                              [args.composed_share] * n))  # fmt: skip
     train = [line for part in parts for line in part]
     (args.out / "train-svg.jsonl").write_text("".join(train), encoding="utf-8")
     mix = list(train)
