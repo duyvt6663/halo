@@ -227,4 +227,4 @@ Go through this list with the participant, one line at a time, and do the publis
 
 ## Research record
 
-The research map for this work is a separate repository. Read [RESEARCH.md](RESEARCH.md) before you update it. Run `crafter` from that repo, and keep code changes in this checkout. The rules in this file still decide what a submission may do.
+The research map for this work is a separate repository. A checkout linked to it holds a local, untracked RESEARCH.md that says where the record is: read it before you update the record. Run `crafter` from that repo, and keep code changes in this checkout. The rules in this file still decide what a submission may do.
