@@ -57,7 +57,8 @@ def load(bench: str, count: int, seed: int) -> list[dict]:
     return items
 
 
-def ask(base_url: str, model: str, item: dict, seed: int, max_tokens: int) -> str:
+def ask(base_url: str, model: str, item: dict, seed: int, max_tokens: int) -> tuple[str, int, int | None]:
+    """The reply's text, the length of its reasoning in characters, and the tokens it generated."""
     content = [{"type": "text", "text": item["text"]}]
     if item["image"]:
         content.insert(0, {"type": "image_url", "image_url": {"url": item["image"]}})
@@ -74,8 +75,10 @@ def ask(base_url: str, model: str, item: dict, seed: int, max_tokens: int) -> st
         headers={"Content-Type": "application/json", "User-Agent": "halo-sketch-eval/1.0"},
     )
     with urllib.request.urlopen(request, timeout=900) as response:  # noqa: S310 - a local server
-        message = json.loads(response.read())["choices"][0]["message"]
-    return message.get("content") or ""
+        answer = json.loads(response.read())
+    message = answer["choices"][0]["message"]
+    reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+    return message.get("content") or "", len(reasoning), (answer.get("usage") or {}).get("completion_tokens")
 
 
 def letter(text: str) -> str | None:
@@ -102,12 +105,16 @@ def main() -> None:
 
             def one(item, bench=bench):
                 try:
-                    reply, error = ask(args.base_url, args.model, item, args.seed, args.max_tokens), None
+                    (reply, reasoning, tokens), error = (
+                        ask(args.base_url, args.model, item, args.seed, args.max_tokens),
+                        None,
+                    )
                 except Exception as exc:  # noqa: BLE001 - a failed request counts as wrong
-                    reply, error = "", repr(exc)[:300]
+                    reply, reasoning, tokens, error = "", 0, None, repr(exc)[:300]
                 picked = letter(reply)
                 return {"bench": bench, "id": item["id"], "answer": item["answer"], "picked": picked,
-                        "correct": picked == item["answer"], "error": error, "reply": reply[-400:]}  # fmt: skip
+                        "correct": picked == item["answer"], "error": error, "reasoning_chars": reasoning, "tokens": tokens,
+                        "tool_text": "<|message|>" in reply, "reply": reply[-400:]}  # fmt: skip
 
             with ThreadPoolExecutor(args.concurrency) as pool:
                 rows = list(pool.map(one, items))
@@ -118,6 +125,9 @@ def main() -> None:
                 "accuracy": round(sum(r["correct"] for r in rows) / max(1, len(rows)), 4),
                 "no_answer": sum(r["picked"] is None for r in rows),
                 "errors": sum(r["error"] is not None for r in rows),
+                "mean_tokens": round(sum(r["tokens"] or 0 for r in rows) / max(1, len(rows)), 1),
+                "with_reasoning": sum(r["reasoning_chars"] > 0 for r in rows),
+                "tool_text": sum(r["tool_text"] for r in rows),
             }
     sys.stdout.write(json.dumps(summary) + "\n")
 
