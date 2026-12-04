@@ -110,13 +110,21 @@ def _wrap(text: str, limit: int) -> list[str]:
     return [*lines, current] if current else lines
 
 
-def render_demo(episode: dict, base: tuple, other: tuple, other_title: str, other_note: str, note: str) -> str:
+def render_demo(
+    episode: dict,
+    base: tuple,
+    other: tuple,
+    other_title: str,
+    other_note: str,
+    note: str,
+    base_title: str = "Base Qwen3-VL-4B",
+) -> str:
     """base and other are (scene or None, messages, calls)."""
     panel_w, image_w = 360, 330
     request_img, h = _jpeg(episode["image"], image_w)
     panels = [("Request", "Freehand marks over a held-out design", request_img, None, [], None)]
     for title, sub, (scene, messages, calls), good in (
-        ("Base Qwen3-VL-4B", "prompted, recorded run", base, False),
+        (base_title, "prompted, recorded run", base, False),
         (other_title, other_note, other, True),
     ):
         image, result = marked_result(episode, scene, good)
