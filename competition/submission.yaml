@@ -34,7 +34,7 @@ partner_tracks: ["modal", "lovable"]
 title: "Muse Glimmer 30B learns to apply freehand edit sketches on posters"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "LoRA SFT of Muse Glimmer 30B with Halo so it carries out freehand edit marks drawn on a poster. The model sees the poster with the marks and calls two tools: inspect_scene, then apply_patches with the edits. An arrow moves a layer, a box resizes it, a cross removes it and a two-headed arrow swaps two layers. The rows are built from Crello designs with synthetic strokes (competition/sketch/build_data.py). The recipe, the eval command and the Modal launcher are in competition/sketch. Prompted, the base model passes 19.8% of 200 held-out requests and spends 2063.9 generated tokens per request. The adapter passes 83.8% and spends 149.9."
+description: "LoRA SFT of Muse Glimmer 30B with Halo so it carries out freehand edit marks drawn on a poster. The model sees the poster with the marks and calls two tools: inspect_scene, then apply_patches with the edits. An arrow moves a layer, a box resizes it, a cross removes it and a two-headed arrow swaps two layers. The sketch rows are built from Crello designs with synthetic strokes (competition/sketch/build_data.py) and mixed with the base model's own answers on general prompts (competition/sketch/replay.py), so the adapter keeps its general skills. The recipe, the eval command and the Modal launcher are in competition/sketch. Prompted, the base model passes 19.8% of 200 held-out requests and spends 2063.9 generated tokens per request. The adapter passes 84.5% and spends 165, and stays within 2.7 points of the base on MMLU-Pro and MMStar."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -71,7 +71,7 @@ result:
   metric: "strict pass rate on 200 held-out sketch-edit requests"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "% of requests"
   baseline: 19.8    # headline number WITHOUT your change (base commit, or the base model)
-  value: 83.8       # the same WITH it
+  value: 84.5       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 42
   conditions: "Eval seeds 0, 1 and 2 (training seed 42). vLLM 0.32.0 from the Halo image, one B200, temperature 0.7, top-p 0.8, at most 2048 generated tokens per turn, 32 requests at a time. Crello test designs, none in training. A request passes only if every marked edit lands within tolerance (position 3% of the long side, size 12%) and every unmarked layer stays put."    # anything else that fixes the measurement: batch size, context length, sampling settings
@@ -80,14 +80,14 @@ result:
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "move accuracy, %", baseline: 5.9, value: 89.5}
-    - {label: "resize accuracy, %", baseline: 9.5, value: 79.2}
-    - {label: "remove accuracy, %", baseline: 73.9, value: 100}
-    - {label: "swap accuracy, %", baseline: 20.4, value: 77.4}
-    - {label: "unmarked layers left alone, runs of 200", baseline: 186, value: 192}
-    - {label: "generated tokens per request", baseline: 2063.9, value: 149.9}
-    - {label: "MMLU-Pro accuracy, %, 300 items", baseline: 82.0, value: 69.7}
-    - {label: "MMStar accuracy, %, 300 items", baseline: 74.0, value: 66.0}
+    - {label: "move accuracy, %", baseline: 5.9, value: 89.9}
+    - {label: "resize accuracy, %", baseline: 9.5, value: 86.6}
+    - {label: "remove accuracy, %", baseline: 73.9, value: 97.6}
+    - {label: "swap accuracy, %", baseline: 20.4, value: 69.9}
+    - {label: "unmarked layers left alone, runs of 200", baseline: 186, value: 188}
+    - {label: "generated tokens per request", baseline: 2063.9, value: 165}
+    - {label: "MMLU-Pro accuracy, %, 300 items", baseline: 81.3, value: 81.7}
+    - {label: "MMStar accuracy, %, 300 items", baseline: 75.7, value: 73.0}
   # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
@@ -113,11 +113,11 @@ optimization:
 finetune:
   checkpoint: "obello-duy/halo-sketch-muse-glimmer-30b-lora"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: "competition/sketch/configs/muse-glimmer-30b-sketch-lora.yaml"            # path of the Halo config you trained with
-  command: "bash competition/sketch/get_data.sh && python scripts/training/sft.py competition/sketch/configs/muse-glimmer-30b-sketch-lora.yaml"           # the training command you ran. Its seed goes in result.seed.
+  recipe: "competition/sketch/configs/muse-glimmer-30b-sketch-lora-v2.yaml"            # path of the Halo config you trained with
+  command: "bash competition/sketch/get_data.sh && python scripts/training/sft.py competition/sketch/configs/muse-glimmer-30b-sketch-lora-v2.yaml"           # the training command you ran. Its seed goes in result.seed.
   dataset: "obello-duy/halo-sketch-edits"           # where your FULL training dataset is, on HuggingFace
   dataset_code: "competition/sketch/build_data.py"      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
+  generated_with: ["vLLM on Modal: meta-models/Muse-Glimmer-30B"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "bash competition/sketch/eval.sh --adapter obello-duy/halo-sketch-muse-glimmer-30b-lora --seed 0"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "obello-duy/halo-sketch-edits"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
@@ -167,8 +167,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5"}
-notes: "eval.sh without --adapter scores the base model. On first use it downloads the data (competition/sketch/get_data.sh): train-muse.jsonl holds the training rows and eval.jsonl the test episodes. build_data.py regenerates the rows and episodes from Crello byte for byte. The accuracy points are the means of the three seeds. The adapter always makes exactly two tool calls. The base hits the 2048-token cap on many requests, so its token count understates what it would spend uncapped. run.minutes is an estimate for a cold cache: with the model already cached, one eval.sh run took about 6 minutes on a B200."           # free form: anything else the judges should know
-limitations: "General skills drop: on 300 items each, MMLU-Pro falls from 82.0% to 69.7% and MMStar from 74.0% to 66.0%. SFT v2 mixes the base model's own answers on general prompts into the rows to address this. The strokes are synthetic; requests drawn by people are not tested yet. Only single-poster edits from Crello are covered, with four gestures."     # free form: where it does not help, what it costs, what you did not test
+notes: "eval.sh without --adapter scores the base model. On first use it downloads the data (competition/sketch/get_data.sh): train-v2-mix.jsonl holds the training rows and eval.jsonl the test episodes. The sketch rows rebuild from Crello byte for byte with python -m competition.sketch.build_data --version 2; the 1,968 general rows in the mix are the base model's own reasoned answers on UltraChat, GSM8K, ARC-Challenge, A-OKVQA and ChartQA training prompts (competition/sketch/replay.py), kept only when finished and, where a reference exists, correct. The accuracy points are the means of the three seeds; the general points score the base and the adapter in the same run, greedy decoding. The model repo's main branch is the entry (v2); its v1 branch holds the first adapter (83.8%, trained on sketch rows only). run.minutes is an estimate for a cold cache: with the model already cached, one eval.sh run took about 6 minutes on a B200."           # free form: anything else the judges should know
+limitations: "Swaps are the weakest gesture: 69.9% against 77.4% for the v1 adapter trained on sketch rows only. MMStar stays 2.7 points under the base (75.7% to 73.0%, 300 items); MMLU-Pro is level (81.3% to 81.7%). The strokes are synthetic; requests drawn by people are not tested yet. Only single-poster edits from Crello are covered, with four gestures."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
