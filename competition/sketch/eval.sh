@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Score a model on the sketch-edit test: serve it with vLLM, play every test request, print the strict pass rate.
+# Run from the root of this checkout inside public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 on one GPU
+# (B200 measured; Muse Glimmer 30B in bf16 needs about 62 GB, so an 80 GB H100 also fits).
+#
+#   bash competition/sketch/eval.sh                                   # the base model, seed 0
+#   bash competition/sketch/eval.sh --adapter <dir or HF repo> --seed 1
+#
+# Options: --model (default meta-models/Muse-Glimmer-30B), --revision, --adapter, --seed (default 0),
+# --episodes (default competition/sketch/data/eval.jsonl; bash competition/sketch/get_data.sh downloads it),
+# --count (default 200), --out (default outputs/sketch-eval). The last line printed is the result as JSON.
+set -euo pipefail
+
+MODEL="meta-models/Muse-Glimmer-30B"
+REVISION="1297fd7dfeac4598948a5d15886968435c81c2b7"
+ADAPTER=""
+SEED=0
+EPISODES="competition/sketch/data/eval.jsonl"
+COUNT=200
+OUT="outputs/sketch-eval"
+PORT="${PORT:-8000}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model) MODEL="$2"; shift 2 ;;
+    --revision) REVISION="$2"; shift 2 ;;
+    --adapter) ADAPTER="$2"; shift 2 ;;
+    --seed) SEED="$2"; shift 2 ;;
+    --episodes) EPISODES="$2"; shift 2 ;;
+    --count) COUNT="$2"; shift 2 ;;
+    --out) OUT="$2"; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[ -f "$EPISODES" ] || { echo "no $EPISODES: run bash competition/sketch/get_data.sh first" >&2; exit 2; }
+mkdir -p "$OUT"
+
+SERVED="$MODEL"
+LORA=()
+if [ -n "$ADAPTER" ]; then
+  if [ ! -d "$ADAPTER" ]; then  # a Hugging Face repo id
+    ADAPTER_DIR="$OUT/adapter"
+    python3 -c "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2])" "$ADAPTER" "$ADAPTER_DIR"
+    ADAPTER="$ADAPTER_DIR"
+  fi
+  SERVED="sketch-adapter"
+  LORA=(--enable-lora --max-lora-rank 64 --lora-modules "$SERVED=$ADAPTER")
+fi
+NAME="$( [ ${#LORA[@]} -gt 0 ] && echo adapter || echo base )-seed$SEED"
+
+vllm serve "$MODEL" --revision "$REVISION" --max-model-len 8192 --max-num-seqs 32 \
+  --limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja \
+  --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+  --port "$PORT" "${LORA[@]}" > "$OUT/vllm-$NAME.log" 2>&1 &
+SERVER=$!
+trap 'kill $SERVER 2>/dev/null || true' EXIT
+healthy() { python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)" "http://127.0.0.1:$PORT/health" 2>/dev/null; }
+for _ in $(seq 1 240); do
+  healthy && break
+  kill -0 $SERVER 2>/dev/null || { tail -50 "$OUT/vllm-$NAME.log" >&2; exit 1; }
+  sleep 5
+done
+healthy || { echo "vLLM not healthy after 20 minutes" >&2; exit 1; }
+
+python3 -m competition.sketch score-endpoint --episodes "$EPISODES" --base-url "http://127.0.0.1:$PORT/v1" \
+  --model "$SERVED" --count "$COUNT" --seed "$SEED" --temperature 0.7 --top-p 0.8 --max-tokens 2048 \
+  --concurrency 32 --out "$OUT/$NAME.jsonl" | tee "$OUT/$NAME.summary.json"
