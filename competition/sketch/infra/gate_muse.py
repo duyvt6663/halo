@@ -46,6 +46,10 @@ ONCE = {"max_containers": 1, "retries": 0}
 
 app = modal.App("halo-sketch-gate-muse")
 volume = modal.Volume.from_name("halo-sketch-gate", version=2)
+# HALO_CHECKOUT (local path) mounts a Halo checkout at /workspace, as Halo's docs launch it: Muse Glimmer support is on
+# whitecircle/halo's competition branch only, and the image's own copy of Halo (1.3.0) has none (whitecircle/halo#357).
+CHECKOUT = os.environ.get("HALO_CHECKOUT", "")
+CHECKOUT_COMMIT = os.environ.get("HALO_CHECKOUT_COMMIT", "image 1.3.0")
 train_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.0")
     .entrypoint([])
@@ -59,11 +63,14 @@ train_image = (
             "TMPDIR": "/mnt/halo/tmp",
             "HALO_DATA_ROOT": "/mnt/halo",
             "HALO_IN_CONTAINER": "1",
+            "HALO_CHECKOUT_COMMIT": CHECKOUT_COMMIT,
         }
     )
     .add_local_file(str(REPO / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja"), TEMPLATE)
     .add_local_dir(str(HERE), f"{CODE}/competition", ignore=["**/__pycache__", "**/data/**"])
 )
+if CHECKOUT:
+    train_image = train_image.add_local_dir(CHECKOUT, "/workspace", ignore=[".git", "**/__pycache__", "tests/**"])
 # Halo's vLLM image puts its own sitecustomize.py on PYTHONPATH, which hides Modal's runtime dependencies, so the
 # image installs modal itself and PYTHONPATH stays as it is (whitecircle/halo#350); the code path is added at run time.
 serve_image = (
@@ -181,8 +188,8 @@ def prepare() -> dict:
     return {**report, "sample_render": sample}
 
 
-def sft_config(rows: int, run_dir: Path) -> dict:
-    steps = math.ceil(rows / (BATCH * ACCUMULATION))
+def sft_config(rows: int, run_dir: Path, dataset: Path, max_steps: int = 0) -> dict:
+    steps = max_steps or math.ceil(rows / (BATCH * ACCUMULATION))
     return {
         # Model, as examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml
         "model_name_or_path": MODEL,
@@ -190,7 +197,7 @@ def sft_config(rows: int, run_dir: Path) -> dict:
         "use_liger_kernel": False,
         "bf16": True,
         # Data: Halo VLM rows (an image part in the user turn, tools as JSON text)
-        "dataset": str(GATE / "train1000.jsonl"),
+        "dataset": str(dataset),
         "conversation_field": "messages",
         "tools_field": "tools",
         "chat_template": TEMPLATE,
@@ -224,7 +231,7 @@ def sft_config(rows: int, run_dir: Path) -> dict:
         "output_dir": str(run_dir / "model"),
         "eval_strategy": "no",
         "save_strategy": "steps",
-        "save_steps": steps,
+        "save_steps": min(steps, 100),  # mid-run checkpoints (about 7 minutes apart), so a lost run resumes
         "save_total_limit": 1,
         "save_only_model": True,
         "logging_steps": 5,
@@ -233,20 +240,51 @@ def sft_config(rows: int, run_dir: Path) -> dict:
     }
 
 
-@app.function(image=train_image, gpu=GPU, volumes={"/mnt/halo": volume}, timeout=60 * 60, **ONCE)
-def train(run: str) -> dict:
+def _gray_row(row: dict) -> dict:
+    import base64
+    import io
+
+    from PIL import Image
+
+    messages = json.loads(row["messages"])
+    for message in messages:
+        for part in message.get("content") if isinstance(message.get("content"), list) else []:
+            if part.get("type") == "image":
+                size = Image.open(io.BytesIO(base64.b64decode(part["image"].split(",", 1)[1]))).size
+                buffer = io.BytesIO()
+                Image.new("RGB", size, (128, 128, 128)).save(buffer, format="JPEG", quality=90)
+                part["image"] = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+    return {**row, "messages": json.dumps(messages)}
+
+
+@app.function(image=train_image, gpu=GPU, volumes={"/mnt/halo": volume}, timeout=3 * 60 * 60, **ONCE)
+def train(run: str, gray: bool = False, max_steps: int = 0, full: bool = False) -> dict:
+    """gray replaces every image with a uniform gray one of the same size: if the loss still falls as before, the
+    answers reach the model without the image (the check asked for on whitecircle/halo#357)."""
     import subprocess
     import threading
     import time
 
     import yaml
 
-    rows = sum(1 for _ in (GATE / "train1000.jsonl").open(encoding="utf-8"))
     run_dir = GATE / run
     if (run_dir / "model").exists():
         raise SystemExit(f"{run_dir}/model exists; pick a new --run")
     run_dir.mkdir(parents=True, exist_ok=True)
-    config = sft_config(rows, run_dir)
+    dataset = GATE / "train1000.jsonl"
+    if full:  # every SFT row, converted as prepare converts the first 1,000 (all of those fit max_length)
+        dataset = run_dir / "train-all.jsonl"
+        with (DATA / "train.jsonl").open(encoding="utf-8") as source, dataset.open("w", encoding="utf-8") as out:
+            for line in source:
+                out.write(json.dumps(convert_row(json.loads(line))) + "\n")
+    if gray:
+        dataset = run_dir / "train1000-gray.jsonl"
+        source_path, dataset = dataset, run_dir / f"{dataset.stem}-gray.jsonl"
+        with source_path.open(encoding="utf-8") as source, dataset.open("w", encoding="utf-8") as out:
+            for line in source:
+                out.write(json.dumps(_gray_row(json.loads(line))) + "\n")
+    rows = sum(1 for _ in dataset.open(encoding="utf-8"))
+    config = sft_config(rows, run_dir, dataset, max_steps)
     (run_dir / "sft.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     # The image's own copy of the template differs from the checkout's; record how (training uses the checkout's).
     shipped = "/workspace/jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja"
@@ -289,6 +327,8 @@ def train(run: str) -> dict:
     stop.set()
     report = {
         "run": run,
+        "halo": os.environ.get("HALO_CHECKOUT_COMMIT"),
+        "gray": gray,
         "rows": rows,
         "steps": config["max_steps"],
         "returncode": returncode,
@@ -545,7 +585,16 @@ def evaluate(
 
 
 @app.local_entrypoint()
-def main(stage: str, run: str = "sft-1k", count: int = 20, models: str = "base,adapter", max_tokens: int = 2048):
+def main(
+    stage: str,
+    run: str = "sft-1k",
+    count: int = 20,
+    models: str = "base,adapter",
+    max_tokens: int = 2048,
+    gray: bool = False,
+    max_steps: int = 0,
+    full: bool = False,
+):
     if stage == "prepare":
         report = prepare.remote()
         sample = report.pop("sample_render")
@@ -557,7 +606,7 @@ def main(stage: str, run: str = "sft-1k", count: int = 20, models: str = "base,a
             (sample or "")[-2500:],
         )
     elif stage == "train":
-        print(json.dumps(train.remote(run), indent=1))
+        print(json.dumps(train.remote(run, gray=gray, max_steps=max_steps, full=full), indent=1))
     elif stage == "smoke":
         print(json.dumps(smoke.remote(count), indent=1))
     elif stage == "evaluate":
