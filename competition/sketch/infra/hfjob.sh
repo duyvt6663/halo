@@ -5,13 +5,16 @@
 #   RUN     run name; outputs go to /mnt/halo/runs/$RUN (the private bucket obello-duy/halo-sketch, mounted rw)
 #   RECIPE  (train) Halo SFT config, relative to the checkout; NPROC GPUs (default 1); MAX_STEPS optional override
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN; SEED (eval, default 0)
-# The checkout is /mnt/halo/code (git archive of halo-private work), copied to /work so it is writable.
+# The checkout is /mnt/halo/code.tar.gz (git archive of halo-private work), unpacked to /work: one file reads fast
+# through the bucket mount, where copying the 3,300-file tree took 11 minutes.
 set -euo pipefail
 : "${STAGE:?}" "${RUN:?}"
 BUCKET=/mnt/halo
 OUT="$BUCKET/runs/$RUN"
 mkdir -p "$OUT"
-rm -rf /work && cp -r "$BUCKET/code" /work && cd /work
+rm -rf /work && mkdir -p /work
+if [ -f "$BUCKET/code.tar.gz" ]; then tar -xzf "$BUCKET/code.tar.gz" -C /work; else cp -r "$BUCKET/code/." /work; fi
+cd /work
 ln -sfn "$BUCKET/data" competition/sketch/data
 ln -sfn "$OUT" outputs
 export PYTHONPATH=/work HF_HOME=/tmp/hf PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_MAX_CONNECTIONS=1
