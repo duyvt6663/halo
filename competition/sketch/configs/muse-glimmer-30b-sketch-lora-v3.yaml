@@ -1,0 +1,48 @@
+# SFT v3 of Muse Glimmer 30B on freehand sketch edits (White Circle Halo Competition, ft-meta): v2's rows (generator v2
+# sketch rows and general replay, 8,078 in all) for two epochs instead of one, since v2's swap errors are mostly one end
+# bound to a neighbouring layer and its loss was still falling at the end. Same 8 rows per optimizer step.
+# Run from the root of this checkout inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0 (or :hopper-1.3.0),
+# with the checkout mounted at /workspace:
+#   torchrun --nproc_per_node 4 scripts/training/sft.py competition/sketch/configs/muse-glimmer-30b-sketch-lora-v3.yaml
+#   (4x H200 with gradient_accumulation_steps 1, as competition/sketch/infra/hfjob.sh sets it)
+# 4x H200: about 75 minutes for 2,020 steps (2.2 s per step, measured on 4 December 2026).
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false
+bf16: true
+dataset: competition/sketch/data/train-v2-mix.jsonl
+conversation_field: messages
+tools_field: tools
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+assistant_message_template: <|start|>assistant
+train_on_completions_only: true
+max_length: 4096
+packing: false
+padding_free: false
+remove_unused_columns: false
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: .*language_model\.layers\.\d+\.(self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 4
+max_steps: 2020
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-4
+lr_scheduler_type: cosine
+warmup_steps: 202
+seed: 42
+dataloader_num_workers: 4
+enable_efficiency_metrics: true
+output_dir: outputs/sketch-muse-glimmer-30b-lora-v3
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 100
+save_total_limit: 2
+save_only_model: true
+logging_steps: 5
+logging_first_step: true
+report_to: none
