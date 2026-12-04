@@ -594,6 +594,7 @@ def main(
     gray: bool = False,
     max_steps: int = 0,
     full: bool = False,
+    seed: int = 0,
 ):
     if stage == "prepare":
         report = prepare.remote()
@@ -610,6 +611,10 @@ def main(
     elif stage == "smoke":
         print(json.dumps(smoke.remote(count), indent=1))
     elif stage == "evaluate":
-        print(json.dumps(evaluate.remote(run=run, count=count, models=models, max_tokens=max_tokens), indent=1))
+        print(
+            json.dumps(
+                evaluate.remote(run=run, count=count, models=models, max_tokens=max_tokens, seed=seed), indent=1
+            )
+        )
     else:
         raise SystemExit("stage must be prepare, train, smoke or evaluate")
