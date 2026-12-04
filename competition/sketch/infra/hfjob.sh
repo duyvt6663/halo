@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entry point for Hugging Face Jobs (the shared Halo HF account). Settings come as environment variables, since the
 # hf CLI reads any dash flag after the image as its own option:
-#   STAGE   check | train | eval | general
+#   STAGE   check | train | eval | general | svgbuild | svgeval
 #   RUN     run name; outputs go to /mnt/halo/runs/$RUN (the private bucket obello-duy/halo-sketch, mounted rw)
 #   RECIPE  (train) Halo SFT config, relative to the checkout; NPROC GPUs (default 1); MAX_STEPS optional override
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN; SEED (eval, default 0);
@@ -64,6 +64,34 @@ case "$STAGE" in
     for m in meta-models/Muse-Glimmer-30B sketch-adapter; do
       python3 -m competition.sketch.general --base-url http://127.0.0.1:8000/v1 --model "$m" \
         --out "$OUT/general-$(basename "$m").jsonl" | tee -a "$OUT/general.log"
+    done
+    ;;
+  svgbuild)
+    python3 -m pip install -q svgelements resvg-py scipy
+    python3 -m competition.sketch.build_svg_data --out /tmp/svgdata --replay "$BUCKET/data/replay.jsonl" \
+      | tee "$OUT/svgbuild.log"
+    mkdir -p "$BUCKET/data/svg" && cp /tmp/svgdata/*.jsonl "$BUCKET/data/svg/"
+    log "svg data copied to the bucket"
+    ;;
+  svgeval)
+    python3 -m pip install -q svgelements resvg-py scipy
+    LORA=()
+    MODELS="meta-models/Muse-Glimmer-30B"
+    if [ -n "${ADAPTER:-}" ] || ls -d "$OUT"/*/checkpoint-* > /dev/null 2>&1; then
+      ADAPTER="${ADAPTER:-$(latest_adapter)}"
+      LORA=(--enable-lora --max-lora-rank 64 --lora-modules "svg-adapter=$ADAPTER")
+      MODELS="${SVG_MODELS:-meta-models/Muse-Glimmer-30B svg-adapter}"
+    fi
+    vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --max-model-len 8192 \
+      --max-num-seqs 64 --limit-mm-per-prompt '{"image": 1, "video": 0}' \
+      --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja \
+      --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
+      "${LORA[@]}" --port 8000 > "$OUT/vllm-svgeval.log" 2>&1 &
+    for _ in $(seq 1 240); do python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" 2>/dev/null && break; sleep 5; done
+    for m in $MODELS; do
+      python3 -m competition.sketch.svg_eval --episodes competition/sketch/data/svg/eval-svg.jsonl \
+        --base-url http://127.0.0.1:8000/v1 --model "$m" --seed "${SEED:-0}" --count "${COUNT:-300}" \
+        --out "$OUT/svg-eval-$(basename "$m")-seed${SEED:-0}.jsonl" | tee -a "$OUT/svg-eval.log"
     done
     ;;
   *) echo "unknown STAGE $STAGE" >&2; exit 2 ;;
