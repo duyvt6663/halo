@@ -203,12 +203,21 @@ def _sample_op(scene: dict, layer: dict, kind: str, pool: list[dict], rng: Rando
     return None
 
 
-def _draw(scene: dict, ops: list[dict], rng: Random):
-    """Draw one gesture per edit over the composed design; return the image and the gesture notes."""
+# Generator versions. v1 made the E07-E19 training data and the frozen test set; v2 (E17) draws tighter boxes, more
+# multi-gesture requests and more swaps, and its plans state where each gesture starts and ends.
+GENERATORS = {
+    1: {"counts": (4, 4, 3), "kinds": (30, 27, 18, 25), "box_jitter": 1.2, "plan_points": False},
+    2: {"counts": (3, 4, 4), "kinds": (30, 27, 12, 31), "box_jitter": 0.5, "plan_points": True},
+}
+
+
+def _draw(scene: dict, ops: list[dict], rng: Random, version: int = 1):
+    """Draw one gesture per edit over the composed design; return the image, the gesture notes, and each gesture's
+    drawn points in image pixels (an arrow's tail and head, a box's corners, a swap's two ends)."""
     long_side = max(scene["width"], scene["height"])
     layer_img, pen = strokes.overlay((scene["width"], scene["height"]))
     color, width = strokes.pen(rng, long_side)
-    notes = []
+    notes, marks = [], []
     for op in ops:
         layer = get_layer(scene, op["id"])
         if rng.random() < 0.25:
@@ -222,20 +231,24 @@ def _draw(scene: dict, ops: list[dict], rng: Random):
             head = (tail[0] + op["dx"], tail[1] + op["dy"])
             strokes.arrow(pen, tail, head, color, width, rng)
             notes.append(f"arrow from {layer['label']} ({op['id']})")
+            marks.append({"tail": tail, "head": head})
         elif op["op"] == "resize":
             target = get_layer(apply_ops(scene, [op]), op["id"])
-            strokes.box(pen, _box(target), color, width, rng)
+            strokes.box(pen, _box(target), color, width, rng, GENERATORS[version]["box_jitter"])
             notes.append(f"box over {layer['label']} ({op['id']})")
+            marks.append({"box": _box(target)})
         elif op["op"] == "remove":
             strokes.cross(pen, _box(layer), color, width, rng)
             notes.append(f"cross over {layer['label']} ({op['id']})")
+            marks.append({})
         else:
             other = get_layer(scene, op["with"])
             strokes.swap(pen, _center(layer), _center(other), color, width, rng)
             notes.append(f"two-headed arrow between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
+            marks.append({"ends": (_center(layer), _center(other))})
     image = compose(scene).convert("RGBA")
     image.alpha_composite(layer_img)
-    return image.convert("RGB"), notes
+    return image.convert("RGB"), notes, marks
 
 
 def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
@@ -259,10 +272,11 @@ def _crosses(a, b) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
-def build_episode(design: dict, index: int, seed: int, edits: int | None = None) -> dict | None:
+def build_episode(design: dict, index: int, seed: int, edits: int | None = None, version: int = 1) -> dict | None:
     """One request on one design: 1 to 3 gestures on distinct layers, an image, and the reference edits."""
+    gen = GENERATORS[version]
     rng = Random(f"{seed}/{design['id']}/{index}")
-    count = edits or rng.choices((1, 2, 3), weights=(4, 4, 3))[0]
+    count = edits or rng.choices((1, 2, 3), weights=gen["counts"])[0]
     pool = _candidates(design)
     rng.shuffle(pool)
     ops, used = [], set()
@@ -271,7 +285,7 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None)
             break
         if layer["id"] in used:
             continue
-        kind = rng.choices(("move", "resize", "remove", "swap"), weights=(30, 27, 18, 25))[0]
+        kind = rng.choices(("move", "resize", "remove", "swap"), weights=gen["kinds"])[0]
         op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
         if op is None or any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops):
             continue
@@ -279,7 +293,7 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None)
         used |= {op["id"], op.get("with", op["id"])}
     if not ops:
         return None  # a design with no editable layer that fits a gesture
-    image, notes = _draw(design, ops, rng)
+    image, notes, marks = _draw(design, ops, rng, version)
     instruction = rng.choice(INSTRUCTIONS)
     return {
         "id": f"{design['id']}-{index}",
@@ -290,6 +304,7 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None)
         "instruction": instruction,
         "edits": ops,
         "gestures": notes,
+        "marks": marks if gen["plan_points"] else None,
     }
 
 
@@ -391,16 +406,28 @@ def _call(name: str, arguments: dict, call_id: str, content: str | None = None) 
     }
 
 
-def _describe(op: dict, scene: dict) -> str:
+def _xy(point) -> str:
+    return f"({round(point[0])}, {round(point[1])})"
+
+
+def _describe(op: dict, scene: dict, mark: dict | None = None) -> str:
+    """One gesture of the plan. With its drawn points (generator v2), the plan says where the gesture starts and ends,
+    in image pixels, before the edit it reads (I15)."""
     label = get_layer(scene, op["id"])["label"]
     if op["op"] == "move":
-        return f"Arrow from the {label} ({op['id']}): move by ({op['dx']}, {op['dy']})."
+        where = f" from {_xy(mark['tail'])} to {_xy(mark['head'])}" if mark else ""
+        return f"Arrow{where} on the {label} ({op['id']}): move by ({op['dx']}, {op['dy']})."
     if op["op"] == "resize":
+        if mark:
+            x0, y0, x1, y1 = mark["box"]
+            return (f"Box from {_xy((x0, y0))} to {_xy((x1, y1))} over the {label} ({op['id']}): "
+                    f"resize to {op['percent']}%.")  # fmt: skip
         return f"Box over the {label} ({op['id']}): resize to {op['percent']}%."
     if op["op"] == "remove":
         return f"Cross over the {label} ({op['id']}): remove."
     other = get_layer(scene, op["with"])["label"]
-    return f"Two-headed arrow between the {label} ({op['id']}) and the {other} ({op['with']}): swap."
+    where = f" from {_xy(mark['ends'][0])} to {_xy(mark['ends'][1])}" if mark else ""
+    return f"Two-headed arrow{where} between the {label} ({op['id']}) and the {other} ({op['with']}): swap."
 
 
 def planned_policy(episode: dict):
@@ -412,7 +439,10 @@ def planned_policy(episode: dict):
         if step == 0:
             return _call("inspect_scene", {}, "call_0")
         if step == 1:
-            plan = " ".join(_describe(op, episode["scene"]) for op in episode["edits"])
+            marks = episode.get("marks") or [None] * len(episode["edits"])
+            plan = " ".join(
+                _describe(op, episode["scene"], mark) for op, mark in zip(episode["edits"], marks, strict=True)
+            )
             return _call("apply_patches", {"ops": episode["edits"]}, "call_1", plan)
         done = ", ".join(
             f"{verbs[op['op']]} the {get_layer(episode['scene'], op['id'])['label']}" for op in episode["edits"]

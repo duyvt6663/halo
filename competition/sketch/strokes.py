@@ -77,11 +77,12 @@ def arrow(draw, start, end, color, width, rng: Random) -> None:
     _head(draw, end, path[-6], color, width, rng)
 
 
-def box(draw, rect, color, width, rng: Random) -> None:
-    """A hand-drawn rectangle: four slightly bent sides, corners that overshoot or fall short."""
+def box(draw, rect, color, width, rng: Random, jitter_widths: float = 1.2) -> None:
+    """A hand-drawn rectangle: four slightly bent sides, corners that overshoot or fall short by up to jitter_widths
+    pen widths (1.2 in generator v1; v2 draws 0.5, since larger jitter left some boxes unreadable, E09)."""
     x0, y0, x1, y1 = rect
     corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
-    jitter = width * 1.2
+    jitter = width * jitter_widths
     corners = [(x + rng.uniform(-jitter, jitter), y + rng.uniform(-jitter, jitter)) for x, y in corners]
     path = []
     for a, b in zip(corners, corners[1:], strict=False):

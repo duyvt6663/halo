@@ -98,6 +98,7 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=1042, help="prepare's evaluation seed (seed + 1000)")
     parser.add_argument("--sft", nargs="*", default=[], help="eval-*.jsonl transcripts to cross with")
+    parser.add_argument("--version", type=int, default=1, choices=(1, 2), help="generator version to check")
     args = parser.parse_args()
     sft = defaultdict(list)
     for path in args.sft:
@@ -108,7 +109,7 @@ def main() -> None:
     rows = []
     for design in iter_designs(args.parquet):
         with Recorder() as recorder:
-            episode = build_episode(design, 0, args.seed)
+            episode = build_episode(design, 0, args.seed, version=args.version)
         if episode is None:
             continue
         ops, details = read_ink(episode, recorder.gestures)
