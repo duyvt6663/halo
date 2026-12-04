@@ -47,7 +47,9 @@ def _shard(shard: int, icon_root: str, per_design: int, seed: int) -> list[str]:
     from . import svg_task  # noqa: PLC0415
     from .crello import iter_designs  # noqa: PLC0415
 
-    icons = [i for i in svg_task.load_icons(Path(icon_root)) if svg_task.split_of(i.name) == "train"]
+    all_icons = svg_task.load_icons(Path(icon_root))
+    splits = svg_task.assign_splits(all_icons)
+    icons = [i for i in all_icons if splits[i.name] == "train"]
     path = hf_hub_download("cyberagent/crello", f"data/train-{shard:05d}-of-00031.parquet", repo_type="dataset")
     rng = random.Random(f"{seed}/{shard}")
     lines = []
@@ -93,10 +95,17 @@ def main() -> None:
         mix += args.replay.read_text(encoding="utf-8").splitlines(keepends=True)
     random.Random(args.seed).shuffle(mix)
     (args.out / "train-svg-mix.jsonl").write_text("".join(mix), encoding="utf-8")
+    # The pilot (review F7): 1,000 sketch rows and a quarter as many replay rows, to measure before scaling.
+    pilot_rng = random.Random(args.seed + 1)
+    replay = args.replay.read_text(encoding="utf-8").splitlines(keepends=True) if args.replay else []
+    pilot = pilot_rng.sample(train, min(1000, len(train))) + pilot_rng.sample(replay, min(250, len(replay)))
+    pilot_rng.shuffle(pilot)
+    (args.out / "train-svg-pilot.jsonl").write_text("".join(pilot), encoding="utf-8")
 
     icons = svg_task.load_icons(args.icons)
-    unseen = [i for i in icons if svg_task.split_of(i.name) == "test"]
-    seen = [i for i in icons if svg_task.split_of(i.name) == "train"]
+    splits = svg_task.assign_splits(icons)
+    unseen = [i for i in icons if splits[i.name] == "test"]
+    seen = [i for i in icons if splits[i.name] == "train"]
     rng = random.Random(args.seed + 1000)
     made = 0
     with (args.out / "eval-svg.jsonl").open("w", encoding="utf-8") as out:

@@ -39,7 +39,8 @@ case "$STAGE" in
     ACC=$(( 8 / (2 * NPROC) )); [ "$ACC" -ge 1 ] || ACC=1
     sed -e "s/^gradient_accumulation_steps: .*/gradient_accumulation_steps: $ACC/" "$RECIPE" > /tmp/recipe.yaml
     if [ -n "${MAX_STEPS:-}" ]; then
-      sed -i -e "s/^max_steps: .*/max_steps: $MAX_STEPS/" -e "s/^save_steps: .*/save_steps: $MAX_STEPS/" /tmp/recipe.yaml
+      SAVE=$(( MAX_STEPS < 100 ? MAX_STEPS : 100 ))  # keep mid-run checkpoints (review F7)
+      sed -i -e "s/^max_steps: .*/max_steps: $MAX_STEPS/" -e "s/^save_steps: .*/save_steps: $SAVE/" /tmp/recipe.yaml
     fi
     cp /tmp/recipe.yaml "$OUT/recipe.yaml"
     log "torchrun on $NPROC GPU(s), accumulation $ACC"
