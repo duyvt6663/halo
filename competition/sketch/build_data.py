@@ -58,7 +58,7 @@ def _sha(path: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path("competition/sketch/data"))
-    parser.add_argument("--per-design", type=int, default=2)
+    parser.add_argument("--per-design", type=int, default=3)
     parser.add_argument("--eval-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
