@@ -5,7 +5,7 @@
 #   RUN     run name; outputs go to /mnt/halo/runs/$RUN (the private bucket obello-duy/halo-sketch, mounted rw)
 #   RECIPE  (train) Halo SFT config, relative to the checkout; NPROC GPUs (default 1); MAX_STEPS optional override
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN; SEED (eval, default 0);
-#   COUNT (eval, default 200 test requests)
+#   COUNT (eval, default 200 test requests); EPISODES (eval) another test file, e.g. competition/sketch/data/eval-v3.jsonl
 # The checkout is /mnt/halo/code.tar.gz (git archive of halo-private work), unpacked to /work: one file reads fast
 # through the bucket mount, where copying the 3,300-file tree took 11 minutes.
 set -euo pipefail
@@ -52,6 +52,7 @@ case "$STAGE" in
     ADAPTER="${ADAPTER:-$(latest_adapter)}"
     log "adapter $ADAPTER seed ${SEED:-0}"
     bash competition/sketch/eval.sh --adapter "$ADAPTER" --seed "${SEED:-0}" --count "${COUNT:-200}" --out "$OUT/eval" \
+      ${EPISODES:+--episodes "$EPISODES"} \
       | tee "$OUT/eval-seed${SEED:-0}.log"
     ;;
   general)

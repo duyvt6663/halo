@@ -7,7 +7,9 @@ Each gesture is generated from the edit it stands for, so a training label is ex
 - swap: a two-headed arc between two layers exchanges their centers.
 """
 
+import json
 import math
+from pathlib import Path
 from random import Random
 
 from PIL import Image, ImageDraw
@@ -148,3 +150,178 @@ def pen(rng: Random, canvas: int) -> tuple[str, int]:
 def overlay(size: tuple[int, int]) -> tuple[Image.Image, ImageDraw.ImageDraw]:
     layer = Image.new("RGBA", size, (0, 0, 0, 0))
     return layer, ImageDraw.Draw(layer)
+
+
+# Generator v3: messier, more human pen marks. Each still stands for an exact edit.
+
+_FONTS: dict | None = None
+
+
+def _fonts() -> dict:
+    """Single-stroke Hershey glyphs (futural, scripts) for lowercase letters, digits and a few signs, taken from the
+    Hershey-Fonts package (MIT): each character is [advance, strokes] in font units, cap line -12, base line 9."""
+    global _FONTS  # noqa: PLW0603
+    if _FONTS is None:
+        _FONTS = json.loads(Path(__file__).with_name("hershey.json").read_text(encoding="utf-8"))
+    return _FONTS
+
+
+def _dense(points, step: float = 4.0) -> list[tuple[float, float]]:
+    out = [points[0]]
+    for a, b in zip(points, points[1:], strict=False):
+        n = max(1, int(math.dist(a, b) / step))
+        out += _line(a, b, n)[1:]
+    return out
+
+
+def hand(draw, path, color, width, rng: Random) -> None:
+    """Draw a path the way a hand does: mostly in one go, sometimes lifted halfway and restarted a little off, sometimes
+    traced twice."""
+    roll = rng.random()
+    if roll < 0.2 and len(path) > 12:
+        cut = rng.randint(len(path) // 3, 2 * len(path) // 3)
+        dx, dy = rng.uniform(-1, 1) * width, rng.uniform(-1, 1) * width
+        _stroke(draw, path[: cut + 2], color, width, rng)
+        _stroke(draw, [(x + dx, y + dy) for x, y in path[max(0, cut - 2) :]], color, width, rng)
+    elif roll < 0.32:
+        _stroke(draw, path, color, width, rng)
+        _stroke(draw, _wobble(path, rng, width * 0.5), color, max(2, width - 1), rng)
+    else:
+        _stroke(draw, path, color, width, rng)
+
+
+def _any_head(draw, tip, previous, color, width, rng: Random) -> None:
+    """An open V head, a one-sided head, or a closed triangle."""
+    style = rng.choices(("v", "half", "triangle"), weights=(6, 2, 2))[0]
+    if style == "v":
+        _head(draw, tip, previous, color, width, rng)
+        return
+    angle = math.atan2(tip[1] - previous[1], tip[0] - previous[0])
+    size = width * rng.uniform(3.0, 4.5)
+    spread = math.radians(rng.uniform(24, 36))
+    ends = [(tip[0] - size * math.cos(angle + s), tip[1] - size * math.sin(angle + s)) for s in (-spread, spread)]
+    if style == "half":
+        end = rng.choice(ends)
+        _stroke(draw, _wobble(_line(tip, end, 8), rng, width * 0.15), color, width, rng)
+        return
+    outline = [tip, ends[0], ends[1], tip]
+    _stroke(draw, _wobble(_dense(outline, 2.0), rng, width * 0.12), color, width, rng)
+
+
+def arrow_v3(draw, start, end, color, width, rng: Random, bend: float | None = None) -> None:
+    """A straight or strongly curved arrow from start to end, with a varied head."""
+    bend = rng.uniform(-0.18, 0.18) if bend is None else bend
+    path = _wobble(_curve(start, end, bend), rng, width * rng.uniform(0.4, 1.0))
+    path[-1] = end
+    hand(draw, path, color, width, rng)
+    _any_head(draw, end, path[-6], color, width, rng)
+
+
+def lasso_path(rect, rng: Random) -> tuple[list[tuple[float, float]], float, float]:
+    """A loose loop around rect; returns the path and its two radii."""
+    x0, y0, x1, y1 = rect
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    rx, ry = (x1 - x0) / 2 * rng.uniform(1.15, 1.35) + 6, (y1 - y0) / 2 * rng.uniform(1.15, 1.4) + 6
+    start = rng.uniform(0, math.tau)
+    sweep = math.tau * rng.uniform(1.0, 1.15)
+    path = [
+        (cx + rx * math.cos(start + sweep * i / 72), cy + ry * math.sin(start + sweep * i / 72)) for i in range(73)
+    ]
+    return path, rx, ry
+
+
+def circle(draw, rect, color, width, rng: Random) -> tuple[float, float]:
+    path, rx, ry = lasso_path(rect, rng)
+    hand(draw, _wobble(path, rng, width * 0.8), color, width, rng)
+    return rx, ry
+
+
+def brackets(draw, rect, color, width, rng: Random) -> None:
+    """Corner marks: an L at each corner of the new size (or at two opposite corners), or square brackets on the short
+    ends of a thin layer, instead of a full box."""
+    x0, y0, x1, y1 = rect
+    jitter = width * 0.5
+    w, h = x1 - x0, y1 - y0
+    if w > 3 * h or h > 3 * w:  # a thin layer, a line of text say: square brackets on its two short ends
+        arm = min(w, h) * rng.uniform(0.3, 0.6) + width
+        if w >= h:
+            ends = [
+                [(x0 + arm, y0), (x0, y0), (x0, y1), (x0 + arm, y1)],
+                [(x1 - arm, y0), (x1, y0), (x1, y1), (x1 - arm, y1)],
+            ]
+        else:
+            ends = [
+                [(x0, y0 + arm), (x0, y0), (x1, y0), (x1, y0 + arm)],
+                [(x0, y1 - arm), (x0, y1), (x1, y1), (x1, y1 - arm)],
+            ]
+        for points in ends:
+            points = [(x + rng.uniform(-jitter, jitter), y + rng.uniform(-jitter, jitter)) for x, y in points]
+            _stroke(draw, _wobble(_dense(points, 3.0), rng, width * 0.25), color, width, rng)
+        return
+    arm_x, arm_y = w * rng.uniform(0.18, 0.3), h * rng.uniform(0.18, 0.3)
+    corners = [((x0, y0), 1, 1), ((x1, y0), -1, 1), ((x1, y1), -1, -1), ((x0, y1), 1, -1)]
+    if rng.random() < 0.35:
+        corners = [corners[0], corners[2]] if rng.random() < 0.5 else [corners[1], corners[3]]
+    for (cx, cy), sx, sy in corners:
+        cx, cy = cx + rng.uniform(-jitter, jitter), cy + rng.uniform(-jitter, jitter)
+        path = _line((cx, cy + sy * arm_y), (cx, cy), 10) + _line((cx, cy), (cx + sx * arm_x, cy), 10)[1:]
+        _stroke(draw, _wobble(path, rng, width * 0.25), color, width, rng)
+
+
+def strike(draw, rect, color, width, rng: Random) -> None:
+    """One or two lines through the layer, a little past its edges."""
+    x0, y0, x1, y1 = rect
+    over = (x1 - x0) * rng.uniform(0.0, 0.1)
+    tilt = (y1 - y0) * rng.uniform(-0.35, 0.35)
+    my = (y0 + y1) / 2 + (y1 - y0) * rng.uniform(-0.15, 0.15)
+    lines = 2 if rng.random() < 0.35 else 1
+    gap = max(width * 2.5, (y1 - y0) * 0.08)
+    for k in range(lines):
+        dy = (k - (lines - 1) / 2) * gap
+        a, b = (x0 - over, my - tilt / 2 + dy), (x1 + over, my + tilt / 2 + dy)
+        hand(draw, _wobble(_line(a, b), rng, width * 0.5), color, width, rng)
+
+
+def scribble(draw, rect, color, width, rng: Random) -> None:
+    """A dense back-and-forth scribble that blacks the layer out."""
+    x0, y0, x1, y1 = rect
+    ix, iy = (x1 - x0) * rng.uniform(0.03, 0.12), (y1 - y0) * rng.uniform(0.03, 0.12)
+    rows = rng.randint(7, 14)
+    path = []
+    for row in range(rows + 1):
+        y = y0 + iy + (y1 - y0 - 2 * iy) * row / rows + rng.uniform(-1, 1) * width
+        x = x0 + ix + rng.uniform(-1, 1) * width if row % 2 == 0 else x1 - ix + rng.uniform(-1, 1) * width
+        path.append((x, y))
+    _stroke(draw, _wobble(_dense(path, 6.0), rng, width * 0.7), color, width, rng)
+
+
+def text_width(text: str, height: float, font: str) -> float:
+    glyphs = _fonts()[font]
+    return sum(8 if ch == " " else glyphs[ch][0] for ch in text) * height / 21
+
+
+def write(draw, text: str, origin, height: float, color, width, rng: Random, font: str) -> None:
+    """Handwritten text with its top-left corner at origin: single-stroke glyphs with a little slant, tilt, size and
+    baseline jitter."""
+    glyphs = _fonts()[font]
+    scale = height / 21
+    slant, tilt = rng.uniform(-0.25, 0.08), rng.uniform(-0.1, 0.1)
+    pen = max(2, round(width * 0.75))
+    cursor = 0.0
+    for ch in text:
+        if ch == " ":
+            cursor += 8
+            continue
+        advance, parts = glyphs[ch]
+        lift = rng.uniform(-1.2, 1.2)
+        size = rng.uniform(0.92, 1.08)
+        for part in parts:
+            points = []
+            for gx, gy in part:
+                u, v = (cursor + gx * size + slant * gy) * scale, (gy * size + 12 + lift) * scale
+                points.append((origin[0] + u * math.cos(tilt) - v * math.sin(tilt),
+                               origin[1] + u * math.sin(tilt) + v * math.cos(tilt)))  # fmt: skip
+            if len(points) == 1:
+                points = points * 2
+            _stroke(draw, _wobble(_dense(points, 3.0), rng, pen * 0.15), color, pen, rng)
+        cursor += advance * rng.uniform(0.95, 1.1)

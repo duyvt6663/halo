@@ -61,8 +61,12 @@ def main() -> None:
     parser.add_argument("--per-design", type=int, default=3)
     parser.add_argument("--eval-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--version", type=int, default=1, choices=(1, 2),
+    parser.add_argument("--version", type=int, default=1, choices=(1, 2, 3),
                         help="generator version of the training rows; the test episodes are always generator v1")  # fmt: skip
+    parser.add_argument("--eval-version", type=int, default=1, choices=(1, 2, 3),
+                        help="generator of the test episodes: 1 is the frozen test set (eval.jsonl); 3 writes eval-v3.jsonl, "
+                             "the same test designs with messier, human-like marks")  # fmt: skip
+    parser.add_argument("--eval-only", action="store_true", help="write the test episodes only")
     args = parser.parse_args()
     suffix = "" if args.version == 1 else f"-v{args.version}"
     args.out.mkdir(parents=True, exist_ok=True)
@@ -72,23 +76,27 @@ def main() -> None:
     from .crello import iter_designs  # noqa: PLC0415
     from .tasks import build_episode, eval_record  # noqa: PLC0415
 
-    with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
-        n = len(TRAIN_SHARDS)
-        parts = list(pool.map(_shard, TRAIN_SHARDS, [args.per_design] * n, [args.seed] * n, [args.version] * n))
+    parts = []
+    if not args.eval_only:
+        with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
+            n = len(TRAIN_SHARDS)
+            parts = list(pool.map(_shard, TRAIN_SHARDS, [args.per_design] * n, [args.seed] * n, [args.version] * n))
     rows = 0
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
-    with plain_path.open("w", encoding="utf-8") as plain, muse_path.open("w", encoding="utf-8") as muse:
-        for lines in parts:
-            for line in lines:
-                plain.write(line)
-                muse.write(json.dumps(to_muse(json.loads(line))) + "\n")
-                rows += 1
+    if not args.eval_only:
+        with plain_path.open("w", encoding="utf-8") as plain, muse_path.open("w", encoding="utf-8") as muse:
+            for lines in parts:
+                for line in lines:
+                    plain.write(line)
+                    muse.write(json.dumps(to_muse(json.loads(line))) + "\n")
+                    rows += 1
     made = 0
-    with (args.out / "eval.jsonl").open("w", encoding="utf-8") as out:
+    eval_path = args.out / ("eval.jsonl" if args.eval_version == 1 else f"eval-v{args.eval_version}.jsonl")
+    with eval_path.open("w", encoding="utf-8") as out:
         for shard in TEST_SHARDS:
             path = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
             for design in iter_designs(path):
-                episode = build_episode(design, 0, args.seed + 1000)
+                episode = build_episode(design, 0, args.seed + 1000, version=args.eval_version)
                 if episode is None:
                     continue
                 out.write(json.dumps(eval_record(episode)) + "\n")
@@ -98,7 +106,8 @@ def main() -> None:
             if made >= args.eval_count:
                 break
     report = {"train_rows": rows, "eval_episodes": made}
-    report.update({p.name: _sha(p) for p in (plain_path, muse_path, args.out / "eval.jsonl")})
+    written = [eval_path] if args.eval_only else [plain_path, muse_path, eval_path]
+    report.update({p.name: _sha(p) for p in written})
     sys.stdout.write(json.dumps(report) + "\n")
 
 

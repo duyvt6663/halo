@@ -208,6 +208,7 @@ def _sample_op(scene: dict, layer: dict, kind: str, pool: list[dict], rng: Rando
 GENERATORS = {
     1: {"counts": (4, 4, 3), "kinds": (30, 27, 18, 25), "box_jitter": 1.2, "plan_points": False},
     2: {"counts": (3, 4, 4), "kinds": (30, 27, 12, 31), "box_jitter": 0.5, "plan_points": True},
+    3: {"counts": (2, 3, 3, 2, 1), "kinds": (28, 27, 15, 30), "box_jitter": 0.5, "plan_points": True, "messy": True},
 }
 
 
@@ -251,6 +252,165 @@ def _draw(scene: dict, ops: list[dict], rng: Random, version: int = 1):
     return image.convert("RGB"), notes, marks
 
 
+INSTRUCTIONS_V3 = INSTRUCTIONS + (
+    "can you do these edits",
+    "Follow my notes on the design.",
+    "fix it like I marked pls",
+    "Make the changes I drew, thanks!",
+    "Apply my markup.",
+    "Here are my edits.",
+)
+REMOVE_NOTES = ("delete", "remove", "del", "delete!")
+
+
+def _percent_note(percent: int, rng: Random) -> str:
+    """A resize written as a person would: the new size, the change, or a factor."""
+    forms = [f"{percent}%", f"+{percent - 100}%" if percent > 100 else f"-{100 - percent}%"]
+    if percent == 150:
+        forms.append("x1.5")
+    return rng.choice(forms)
+
+
+def _note_spot(scene: dict, rect, width: float, height: float, avoid: list) -> tuple[float, float]:
+    """The top-left corner for a handwritten note beside rect (right, left, below or above), on the canvas and clear of
+    the other gestures (and of text layers) when it can be."""
+    x0, y0, x1, y1 = rect
+    gap = 0.012 * max(scene["width"], scene["height"])
+    spots = [(x1 + gap, (y0 + y1 - height) / 2), (x0 - gap - width, (y0 + y1 - height) / 2),
+             ((x0 + x1 - width) / 2, y1 + gap), ((x0 + x1 - width) / 2, y0 - gap - height)]  # fmt: skip
+    text = [_box(layer) for layer in scene["layers"] if layer["kind"] == "text"]
+    for blocked in (avoid + text, avoid):
+        for x, y in spots:
+            on_canvas = x >= 4 and y >= 4 and x + width <= scene["width"] - 4 and y + height <= scene["height"] - 4
+            if on_canvas and not any(_crosses((x, y, x + width, y + height), other) for other in blocked):
+                return x, y
+    x, y = spots[0]
+    return min(max(4, x), scene["width"] - width - 4), min(max(4, y), scene["height"] - height - 4)
+
+
+def _write_note(pen, scene: dict, rect, text: str, style: tuple, rng: Random, avoid: list) -> None:
+    """Handwrite text beside rect; style is (text height, font, pen color, pen width)."""
+    height, font, color, width = style
+    spot = _note_spot(scene, rect, strokes.text_width(text, height, font), height, avoid)
+    strokes.write(pen, text, spot, height, color, width, rng, font)
+
+
+def _draw_v3(scene: dict, ops: list[dict], rng: Random):
+    """Generator v3: the same exact edits, drawn the many ways people mark them up. Moves are straight or strongly
+    curved arrows, or a circle around the layer with an arrow leaving it; resizes are boxes, corner marks, or a circle
+    with the size written beside it; removes are crosses, lines through, scribbles, or a circle with "delete" written;
+    swaps are a two-headed arrow, two arrows, or two circles with "swap" written. Strokes are sometimes lifted and
+    restarted or traced twice. Arrows keep v1's meaning: the layer moves by head minus tail."""
+    long_side = max(scene["width"], scene["height"])
+    layer_img, pen = strokes.overlay((scene["width"], scene["height"]))
+    color, width = strokes.pen(rng, long_side)
+    feet = [_footprint(scene, op) for op in ops]
+    notes, marks = [], []
+    for number, op in enumerate(ops):
+        avoid = feet[:number] + feet[number + 1 :]
+        layer = get_layer(scene, op["id"])
+        if rng.random() < 0.25:
+            color, width = strokes.pen(rng, long_side)
+        font = rng.choice(("futural", "scripts"))
+        text_height = rng.uniform(0.035, 0.06) * long_side
+        cx, cy = _center(layer)
+
+        if op["op"] == "move":
+            shape = rng.choices(("arrow", "curved arrow", "circle and arrow"), weights=(4, 3, 3))[0]
+            tail = None
+            if shape == "circle and arrow":
+                _, rx, ry = strokes.lasso_path(_box(layer), Random(rng.random()))
+                angle = math.atan2(op["dy"], op["dx"])
+                tail = (cx + rx * math.cos(angle), cy + ry * math.sin(angle))
+                head = (tail[0] + op["dx"], tail[1] + op["dy"])
+                if not (0 <= head[0] <= scene["width"] and 0 <= head[1] <= scene["height"]):
+                    shape, tail = "arrow", None
+                else:
+                    strokes.circle(pen, _box(layer), color, width, rng)
+            if tail is None:
+                mx, my = layer["width"] * 0.2, layer["height"] * 0.2
+                tail = (rng.uniform(layer["x"] + mx, layer["x"] + layer["width"] - mx),
+                        rng.uniform(layer["y"] + my, layer["y"] + layer["height"] - my))  # fmt: skip
+            head = (tail[0] + op["dx"], tail[1] + op["dy"])
+            bend = rng.choice((-1, 1)) * rng.uniform(0.25, 0.45) if shape == "curved arrow" else None
+            strokes.arrow_v3(pen, tail, head, color, width, rng, bend)
+            notes.append(f"{shape} from {layer['label']} ({op['id']})")
+            marks.append({"shape": shape, "tail": tail, "head": head})
+        elif op["op"] == "resize":
+            target = _box(get_layer(apply_ops(scene, [op]), op["id"]))
+            shape = rng.choices(("box", "corner marks", "circle and note"), weights=(35, 30, 35))[0]
+            if shape == "circle and note":
+                text = _percent_note(op["percent"], rng)
+                rx, ry = strokes.circle(pen, _box(layer), color, width, rng)
+                _write_note(
+                    pen,
+                    scene,
+                    (cx - rx, cy - ry, cx + rx, cy + ry),
+                    text,
+                    (text_height, font, color, width),
+                    rng,
+                    avoid,
+                )
+                marks.append({"shape": shape, "note": text})
+            else:
+                if shape == "box":
+                    strokes.box(pen, target, color, width, rng, 0.5)
+                else:
+                    strokes.brackets(pen, target, color, width, rng)
+                marks.append({"shape": shape, "box": target})
+            notes.append(f"{shape} over {layer['label']} ({op['id']})")
+        elif op["op"] == "remove":
+            shape = rng.choices(("cross", "line through", "scribble", "circle and note"), weights=(4, 2, 2, 2))[0]
+            if shape == "circle and note":
+                text = rng.choice(REMOVE_NOTES)
+                rx, ry = strokes.circle(pen, _box(layer), color, width, rng)
+                _write_note(
+                    pen,
+                    scene,
+                    (cx - rx, cy - ry, cx + rx, cy + ry),
+                    text,
+                    (text_height, font, color, width),
+                    rng,
+                    avoid,
+                )
+                marks.append({"shape": shape, "note": text})
+            else:
+                {"cross": strokes.cross, "line through": strokes.strike, "scribble": strokes.scribble}[shape](
+                    pen, _box(layer), color, width, rng
+                )
+                marks.append({"shape": shape})
+            notes.append(f"{shape} over {layer['label']} ({op['id']})")
+        else:
+            other = get_layer(scene, op["with"])
+            first, second = _center(layer), _center(other)
+            shape = rng.choices(("two-headed arrow", "two arrows", "circles and note"), weights=(5, 2.5, 2.5))[0]
+            if shape == "two-headed arrow":
+                strokes.swap(pen, first, second, color, width, rng)
+                marks.append({"shape": shape, "ends": (first, second)})
+            elif shape == "two arrows":
+                bend = rng.uniform(0.2, 0.4)
+                strokes.arrow_v3(pen, first, second, color, width, rng, bend)
+                strokes.arrow_v3(pen, second, first, color, width, rng, bend)
+                marks.append({"shape": shape, "ends": (first, second)})
+            else:
+                strokes.circle(pen, _box(layer), color, width, rng)
+                strokes.circle(pen, _box(other), color, width, rng)
+                if rng.random() < 0.5:
+                    strokes.hand(
+                        pen, strokes._wobble(strokes._line(first, second), rng, width * 0.6), color, width, rng
+                    )  # noqa: SLF001
+                mid = ((first[0] + second[0]) / 2, (first[1] + second[1]) / 2)
+                w = strokes.text_width("swap", text_height, font)
+                spot = (min(max(4, mid[0] - w / 2), scene["width"] - w - 4),
+                        min(max(4, mid[1] - text_height * 1.6), scene["height"] - text_height - 4))  # fmt: skip
+                strokes.write(pen, "swap", spot, text_height, color, width, rng, font)
+                marks.append({"shape": shape, "note": "swap"})
+            notes.append(f"{shape} between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
+    image = compose(scene).convert("RGBA")
+    image.alpha_composite(layer_img)
+    return image.convert("RGB"), notes, marks
+
+
 def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     """The area a gesture's strokes cover, so two gestures in one request never cross."""
     layer = get_layer(scene, op["id"])
@@ -273,10 +433,10 @@ def _crosses(a, b) -> bool:
 
 
 def build_episode(design: dict, index: int, seed: int, edits: int | None = None, version: int = 1) -> dict | None:
-    """One request on one design: 1 to 3 gestures on distinct layers, an image, and the reference edits."""
+    """One request on one design: 1 to 3 gestures (1 to 5 in generator v3) on distinct layers, an image, and the reference edits."""
     gen = GENERATORS[version]
     rng = Random(f"{seed}/{design['id']}/{index}")
-    count = edits or rng.choices((1, 2, 3), weights=gen["counts"])[0]
+    count = edits or rng.choices(range(1, len(gen["counts"]) + 1), weights=gen["counts"])[0]
     pool = _candidates(design)
     rng.shuffle(pool)
     ops, used = [], set()
@@ -285,16 +445,22 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
             break
         if layer["id"] in used:
             continue
-        kind = rng.choices(("move", "resize", "remove", "swap"), weights=gen["kinds"])[0]
-        op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
-        if op is None or any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops):
+        for _ in range(3 if gen.get("messy") else 1):  # v3 tries other kinds before giving a layer up
+            kind = rng.choices(("move", "resize", "remove", "swap"), weights=gen["kinds"])[0]
+            op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
+            if op is not None and not any(
+                _crosses(_footprint(design, op), _footprint(design, other)) for other in ops
+            ):
+                break
+            op = None
+        if op is None:
             continue
         ops.append(op)
         used |= {op["id"], op.get("with", op["id"])}
     if not ops:
         return None  # a design with no editable layer that fits a gesture
-    image, notes, marks = _draw(design, ops, rng, version)
-    instruction = rng.choice(INSTRUCTIONS)
+    image, notes, marks = _draw_v3(design, ops, rng) if gen.get("messy") else _draw(design, ops, rng, version)
+    instruction = rng.choice(INSTRUCTIONS_V3 if gen.get("messy") else INSTRUCTIONS)
     return {
         "id": f"{design['id']}-{index}",
         "design": design["id"],
@@ -414,6 +580,28 @@ def _describe(op: dict, scene: dict, mark: dict | None = None) -> str:
     """One gesture of the plan. With its drawn points (generator v2), the plan says where the gesture starts and ends,
     in image pixels, before the edit it reads (I15)."""
     label = get_layer(scene, op["id"])["label"]
+    shape = (mark or {}).get("shape")
+    if shape:
+        name, note = shape[0].upper() + shape[1:], mark.get("note")
+        if op["op"] == "move":
+            return (f"{name} from {_xy(mark['tail'])} to {_xy(mark['head'])} on the {label} ({op['id']}): "
+                    f"move by ({op['dx']}, {op['dy']}).")  # fmt: skip
+        if op["op"] == "resize":
+            if note:
+                return f'Circle around the {label} ({op["id"]}) with "{note}" written: resize to {op["percent"]}%.'
+            x0, y0, x1, y1 = mark["box"]
+            return (f"{name} from {_xy((x0, y0))} to {_xy((x1, y1))} over the {label} ({op['id']}): "
+                    f"resize to {op['percent']}%.")  # fmt: skip
+        if op["op"] == "remove":
+            if note:
+                return f'Circle around the {label} ({op["id"]}) with "{note}" written: remove.'
+            return f"{name} over the {label} ({op['id']}): remove."
+        other = get_layer(scene, op["with"])["label"]
+        if note:
+            return (f'Circles around the {label} ({op["id"]}) and the {other} ({op["with"]}) with "swap" written: '
+                    "swap.")  # fmt: skip
+        return (f"{name} from {_xy(mark['ends'][0])} to {_xy(mark['ends'][1])} between the {label} ({op['id']}) "
+                f"and the {other} ({op['with']}): swap.")  # fmt: skip
     if op["op"] == "move":
         where = f" from {_xy(mark['tail'])} to {_xy(mark['head'])}" if mark else ""
         return f"Arrow{where} on the {label} ({op['id']}): move by ({op['dx']}, {op['dy']})."
