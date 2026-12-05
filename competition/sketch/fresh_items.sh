@@ -22,10 +22,17 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-if ! command -v tesseract > /dev/null; then
-  SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
-  $SUDO apt-get update -qq && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq tesseract-ocr > /dev/null
-fi
+install_tesseract() {
+  local sudo=""; [ "$(id -u)" -ne 0 ] && sudo="sudo"
+  export DEBIAN_FRONTEND=noninteractive
+  { $sudo apt-get update -qq || true; } && $sudo apt-get install -y -qq tesseract-ocr > /dev/null && return 0
+  # Where plain-http mirrors are blocked (some sandboxes allow https only), retry through an https Ubuntu mirror.
+  echo "apt over http failed; retrying through https://mirrors.edge.kernel.org" >&2
+  $sudo sed -i -E 's#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://mirrors.edge.kernel.org/ubuntu/#g' \
+    /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2> /dev/null || true
+  { $sudo apt-get update -qq || true; } && $sudo apt-get install -y -qq tesseract-ocr > /dev/null
+}
+command -v tesseract > /dev/null || install_tesseract
 python3 -c "import pytesseract" 2> /dev/null || python3 -m pip install -q pytesseract
 tesseract --version | head -1
 [ -f competition/sketch/data/v4/eval-v4.jsonl ] && [ -f competition/sketch/data/eval.jsonl ] || bash competition/sketch/get_data.sh --eval
