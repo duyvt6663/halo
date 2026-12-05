@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entry point for Hugging Face Jobs (the shared Halo HF account). Settings come as environment variables, since the
 # hf CLI reads any dash flag after the image as its own option:
-#   STAGE   check | train | eval | general | svgbuild | svgeval
+#   STAGE   check | train | eval | fresh | general | svgbuild | svgeval
 #   RUN     run name; outputs go to /mnt/halo/runs/$RUN (the private bucket obello-duy/halo-sketch, mounted rw)
 #   RECIPE  (train) Halo SFT config, relative to the checkout; NPROC GPUs (default 1); MAX_STEPS optional override
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN (eval: "base" scores the base
@@ -58,16 +58,37 @@ case "$STAGE" in
       ${EPISODES:+--episodes "$EPISODES"} \
       | tee "$OUT/eval-seed${SEED:-0}.log"
     ;;
+  fresh)
+    # Fresh test items on designs neither test file used (as the judges' fresh-items step), then the base model and
+    # the adapter on them.
+    ADAPTER="${ADAPTER:-$(latest_adapter)}"
+    bash competition/sketch/fresh_items.sh --seed "${SEED:-7}" --out "$OUT/fresh" | tee "$OUT/fresh.log"
+    for who in base "$ADAPTER"; do
+      [ "$who" = base ] && LORA_ARGS=() || LORA_ARGS=(--adapter "$who")
+      bash competition/sketch/eval.sh "${LORA_ARGS[@]}" --seed 0 --out "$OUT/eval" \
+        --episodes "$OUT/fresh/fresh-v4-seed${SEED:-7}.jsonl" | tee -a "$OUT/fresh.log"
+    done
+    ;;
   general)
     ADAPTER="${ADAPTER:-$(latest_adapter)}"
-    python3 -m pip install -q pyarrow
+    # IFEval's checker is Google's (google-research/instruction_following_eval); nltk 3.9 dropped the pickled punkt it reads.
+    python3 -m pip install -q pyarrow langdetect absl-py immutabledict "nltk<3.9"
+    mkdir -p /tmp/ifeval/instruction_following_eval && touch /tmp/ifeval/instruction_following_eval/__init__.py
+    for f in instructions.py instructions_registry.py instructions_util.py; do
+      python3 -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+        "https://raw.githubusercontent.com/google-research/google-research/master/instruction_following_eval/$f" \
+        "/tmp/ifeval/instruction_following_eval/$f"
+    done
+    python3 -c "import nltk; nltk.download('punkt', quiet=True)"
     vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --max-model-len 8192 \
       --max-num-seqs 64 --limit-mm-per-prompt '{"image": 1, "video": 0}' \
       --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --reasoning-parser muse_glimmer \
+      --enable-auto-tool-choice --tool-call-parser muse_glimmer \
       --enable-lora --max-lora-rank 64 --lora-modules "sketch-adapter=$ADAPTER" --port 8000 > "$OUT/vllm-general.log" 2>&1 &
     for _ in $(seq 1 240); do python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" 2>/dev/null && break; sleep 5; done
     for m in meta-models/Muse-Glimmer-30B sketch-adapter; do
-      python3 -m competition.sketch.general --base-url http://127.0.0.1:8000/v1 --model "$m" \
+      python3 -m competition.sketch.general --base-url http://127.0.0.1:8000/v1 --model "$m" --ifeval-lib /tmp/ifeval \
+        ${GENERAL_BENCH:+--bench $GENERAL_BENCH} \
         --out "$OUT/general-$(basename "$m").jsonl" | tee -a "$OUT/general.log"
     done
     ;;
