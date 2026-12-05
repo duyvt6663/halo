@@ -33,6 +33,7 @@ Strict pass rate on 200 held-out requests over Crello test designs with generato
 - Unmarked layers left alone, runs of 200: 179.3 → 183.3
 - Generated tokens per request: 2,621 → 182.1
 - The original 200 requests with simpler marks, under the same tools (`v4/eval-v1-api2.jsonl`): 13.0% → 85.2%
+- 200 fresh requests made by `competition/sketch/fresh_items.sh` (generator v4, seed 7, Crello test designs neither test file uses), eval seed 0: 17.0% → 79.5%
 - General skills, 300 items each, base and adapter in the same run (`competition/sketch/general.py`): MMLU-Pro 81.3% → 80.0%, MMStar 75.0% → 70.0%, GSM8K 97.0% → 97.0%, IFEval (strict, prompt level) 91.0% → 89.7%, BFCL v3 simple tool calls 87.7% → 80.3%
 
 ## How to reproduce
