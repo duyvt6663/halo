@@ -33,7 +33,7 @@ install_tesseract() {
   { $sudo apt-get update -qq || true; } && $sudo apt-get install -y -qq tesseract-ocr > /dev/null
 }
 command -v tesseract > /dev/null || install_tesseract
-python3 -c "import pytesseract" 2> /dev/null || python3 -m pip install -q pytesseract
+python3 -c "import pytesseract, pyarrow" 2> /dev/null || python3 -m pip install -q pytesseract pyarrow  # the vllm image has neither
 tesseract --version | head -1
 [ -f competition/sketch/data/v4/eval-v4.jsonl ] && [ -f competition/sketch/data/eval.jsonl ] || bash competition/sketch/get_data.sh --eval
 mkdir -p "$OUT"
