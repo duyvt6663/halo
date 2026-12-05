@@ -172,7 +172,10 @@ def inspect_scene(scene: dict) -> dict:
 
 def _text_image(text: str, width: int, height: int, color: str) -> bytes:
     image = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
-    font = ImageFont.load_default(size=max(8, int(height * 0.8)))
+    try:
+        font = ImageFont.load_default(size=max(8, int(height * 0.8)))
+    except TypeError:  # Pillow before 10.1 (an evaluation image may have one): the fixed-size default font
+        font = ImageFont.load_default()
     ImageDraw.Draw(image).text((width / 2, height / 2), text, fill=color, font=font, anchor="mm")
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
