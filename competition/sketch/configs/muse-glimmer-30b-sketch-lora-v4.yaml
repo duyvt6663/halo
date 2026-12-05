@@ -22,7 +22,7 @@ chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
 force_chat_template: true
 assistant_message_template: <|start|>assistant
 train_on_completions_only: true
-max_length: 4096
+max_length: 5120  # v4 rows run longer: API 2's prompt, tools and inspect_scene (texts, colours); one row hit 4,336
 packing: false
 padding_free: false
 remove_unused_columns: false
