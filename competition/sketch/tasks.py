@@ -208,7 +208,14 @@ def _sample_op(scene: dict, layer: dict, kind: str, pool: list[dict], rng: Rando
 GENERATORS = {
     1: {"counts": (4, 4, 3), "kinds": (30, 27, 18, 25), "box_jitter": 1.2, "plan_points": False},
     2: {"counts": (3, 4, 4), "kinds": (30, 27, 12, 31), "box_jitter": 0.5, "plan_points": True},
-    3: {"counts": (2, 3, 3, 2, 1), "kinds": (28, 27, 15, 30), "box_jitter": 0.5, "plan_points": True, "messy": True},
+    3: {
+        "counts": (2, 3, 3, 2, 1),
+        "kinds": (28, 27, 15, 30),
+        "box_jitter": 0.5,
+        "plan_points": True,
+        "messy": True,
+        "group_share": 0.3,
+    },
 }
 
 
@@ -263,6 +270,91 @@ INSTRUCTIONS_V3 = INSTRUCTIONS + (
 REMOVE_NOTES = ("delete", "remove", "del", "delete!")
 
 
+def _inside_share(layer: dict, box) -> float:
+    """The share of layer's area inside box."""
+    x0, y0, x1, y1 = _box(layer)
+    ix = max(0, min(x1, box[2]) - max(x0, box[0]))
+    iy = max(0, min(y1, box[3]) - max(y0, box[1]))
+    return ix * iy / max(1, (x1 - x0) * (y1 - y0))
+
+
+def _union(layers: list[dict]) -> tuple[float, float, float, float]:
+    boxes = [_box(layer) for layer in layers]
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
+def expand(step: dict, scene: dict) -> list[dict]:
+    """The per-layer edits of one gesture. A group gesture (generator v3) applies to each circled layer: the same move,
+    removal, or a scale about the group's center (each layer resized, and its center moved away from the group's)."""
+    if step["op"] != "group":
+        return [step]
+    if step["kind"] == "move":
+        return [{"op": "move", "id": i, "dx": step["dx"], "dy": step["dy"]} for i in step["ids"]]
+    if step["kind"] == "remove":
+        return [{"op": "remove", "id": i} for i in step["ids"]]
+    members = [get_layer(scene, i) for i in step["ids"]]
+    x0, y0, x1, y1 = _union(members)
+    gx, gy = (x0 + x1) / 2, (y0 + y1) / 2
+    factor = step["percent"] / 100 - 1
+    ops = []
+    for layer in members:
+        cx, cy = _center(layer)
+        ops.append({"op": "resize", "id": layer["id"], "percent": step["percent"]})
+        dx, dy = round((cx - gx) * factor), round((cy - gy) * factor)
+        if dx or dy:
+            ops.append({"op": "move", "id": layer["id"], "dx": dx, "dy": dy})
+    return ops
+
+
+def _sample_group(scene: dict, seed: dict, pool: list[dict], kind: str, rng: Random) -> dict | None:
+    """A group gesture: seed and its nearest free layers (2 to 4 in all), circled together, with no other editable
+    layer inside the circle; the edit keeps every member on the canvas."""
+    area = scene["width"] * scene["height"]
+    editable = [layer for layer in scene["layers"] if layer["editable"]]
+    near = sorted(
+        (layer for layer in pool if layer is not seed), key=lambda layer: math.dist(_center(layer), _center(seed))
+    )
+    want = rng.choice((2, 3)) if kind == "resize" else rng.choice((2, 2, 3, 3, 4))
+    group = [seed]
+    for layer in near[:6]:
+        if len(group) == want:
+            break
+        trial = group + [layer]
+        x0, y0, x1, y1 = box = _union(trial)
+        if (x1 - x0) * (y1 - y0) > 0.4 * area:
+            continue
+        if any(other not in trial and _inside_share(other, box) > 0.1 for other in editable):
+            continue
+        group = trial
+    if len(group) < 2:
+        return None
+    ids = [layer["id"] for layer in group]
+    long_side = max(scene["width"], scene["height"])
+
+    def fits(step):
+        edited = apply_ops(scene, expand(step, scene))
+        return all(_on_canvas(get_layer(edited, i), scene) for i in ids)
+
+    if kind == "remove":
+        x0, y0, x1, y1 = _union(group)
+        return {"op": "group", "kind": "remove", "ids": ids} if (x1 - x0) * (y1 - y0) <= 0.35 * area else None
+    for _ in range(30):
+        if kind == "move":
+            length, angle = rng.uniform(0.1, 0.3) * long_side, rng.uniform(0, math.tau)
+            step = {"op": "group", "kind": "move", "ids": ids, "dx": round(length * math.cos(angle)),
+                    "dy": round(length * math.sin(angle))}  # fmt: skip
+        else:
+            step = {
+                "op": "group",
+                "kind": "resize",
+                "ids": ids,
+                "percent": rng.choice((60, 70, 75, 80, 125, 130, 150)),
+            }
+        if fits(step):
+            return step
+    return None
+
+
 def _percent_note(percent: int, rng: Random) -> str:
     """A resize written as a person would: the new size, the change, or a factor."""
     forms = [f"{percent}%", f"+{percent - 100}%" if percent > 100 else f"-{100 - percent}%"]
@@ -295,6 +387,35 @@ def _write_note(pen, scene: dict, rect, text: str, style: tuple, rng: Random, av
     strokes.write(pen, text, spot, height, color, width, rng, font)
 
 
+def _draw_group(pen, scene: dict, op: dict, style: tuple, rng: Random, avoid: list) -> dict:
+    """A circle around the group, then an arrow leaving it (move), the size written beside it (resize), or a cross over
+    it or "delete" written beside it (remove). Returns the gesture's mark."""
+    _, _, color, width = style
+    box = _union([get_layer(scene, i) for i in op["ids"]])
+    gx, gy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    rx, ry = strokes.circle(pen, box, color, width, rng)
+    ring = (gx - rx, gy - ry, gx + rx, gy + ry)
+    if op["kind"] == "move":
+        angle = math.atan2(op["dy"], op["dx"])
+        tail = (gx + rx * math.cos(angle), gy + ry * math.sin(angle))
+        head = (tail[0] + op["dx"], tail[1] + op["dy"])
+        if not (0 <= head[0] <= scene["width"] and 0 <= head[1] <= scene["height"]):
+            tail = (gx, gy)  # an arrow from the middle of the circle when one from its edge would leave the canvas
+            head = (gx + op["dx"], gy + op["dy"])
+        strokes.arrow_v3(pen, tail, head, color, width, rng)
+        return {"shape": "group circle and arrow", "tail": tail, "head": head}
+    if op["kind"] == "resize":
+        text = _percent_note(op["percent"], rng)
+        _write_note(pen, scene, ring, text, style, rng, avoid)
+        return {"shape": "group circle and note", "note": text}
+    if rng.random() < 0.5:
+        strokes.cross(pen, ring, color, width, rng)
+        return {"shape": "group circle and cross"}
+    text = rng.choice(REMOVE_NOTES)
+    _write_note(pen, scene, ring, text, style, rng, avoid)
+    return {"shape": "group circle and note", "note": text}
+
+
 def _draw_v3(scene: dict, ops: list[dict], rng: Random):
     """Generator v3: the same exact edits, drawn the many ways people mark them up. Moves are straight or strongly
     curved arrows, or a circle around the layer with an arrow leaving it; resizes are boxes, corner marks, or a circle
@@ -308,11 +429,15 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
     notes, marks = [], []
     for number, op in enumerate(ops):
         avoid = feet[:number] + feet[number + 1 :]
-        layer = get_layer(scene, op["id"])
         if rng.random() < 0.25:
             color, width = strokes.pen(rng, long_side)
         font = rng.choice(("futural", "scripts"))
         text_height = rng.uniform(0.035, 0.06) * long_side
+        if op["op"] == "group":
+            notes.append(f"circle around {len(op['ids'])} layers ({', '.join(op['ids'])}): {op['kind']} them")
+            marks.append(_draw_group(pen, scene, op, (text_height, font, color, width), rng, avoid))
+            continue
+        layer = get_layer(scene, op["id"])
         cx, cy = _center(layer)
 
         if op["op"] == "move":
@@ -413,6 +538,12 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
 
 def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     """The area a gesture's strokes cover, so two gestures in one request never cross."""
+    if op["op"] == "group":
+        feet = [_footprint(scene, each) for each in expand(op, scene)]
+        x0, y0 = min(f[0] for f in feet), min(f[1] for f in feet)
+        x1, y1 = max(f[2] for f in feet), max(f[3] for f in feet)
+        mx, my = (x1 - x0) * 0.15, (y1 - y0) * 0.15  # the circle around the group
+        return x0 - mx, y0 - my, x1 + mx, y1 + my
     layer = get_layer(scene, op["id"])
     x0, y0, x1, y1 = _box(layer)
     if op["op"] == "move":
@@ -445,6 +576,19 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
             break
         if layer["id"] in used:
             continue
+        op = None
+        if gen.get("group_share") and rng.random() < gen["group_share"]:  # v1 and v2 draw no number here
+            kind = rng.choices(("move", "resize", "remove"), weights=(4, 3, 3))[0]
+            op = _sample_group(design, layer, [p for p in pool if p["id"] not in used], kind, rng)
+            if op is not None and (
+                any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops)
+                or sum(len(expand(each, design)) for each in [*ops, op]) > 8
+            ):
+                op = None
+            if op is not None:
+                ops.append(op)
+                used |= set(op["ids"])
+                continue
         for _ in range(3 if gen.get("messy") else 1):  # v3 tries other kinds before giving a layer up
             kind = rng.choices(("move", "resize", "remove", "swap"), weights=gen["kinds"])[0]
             op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
@@ -454,6 +598,8 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
                 break
             op = None
         if op is None:
+            continue
+        if sum(len(expand(each, design)) for each in [*ops, op]) > 8:
             continue
         ops.append(op)
         used |= {op["id"], op.get("with", op["id"])}
@@ -468,7 +614,8 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
         "scene": design,
         "image": image,
         "instruction": instruction,
-        "edits": ops,
+        "edits": [edit for op in ops for edit in expand(op, design)],
+        "steps": ops if gen.get("messy") else None,  # v3: one item per gesture; a group gesture holds several edits
         "gestures": notes,
         "marks": marks if gen["plan_points"] else None,
     }
@@ -579,6 +726,20 @@ def _xy(point) -> str:
 def _describe(op: dict, scene: dict, mark: dict | None = None) -> str:
     """One gesture of the plan. With its drawn points (generator v2), the plan says where the gesture starts and ends,
     in image pixels, before the edit it reads (I15)."""
+    if op["op"] == "group":
+        names = ", ".join(f"the {get_layer(scene, i)['label']} ({i})" for i in op["ids"])
+        note = mark.get("note")
+        if op["kind"] == "move":
+            return (f"Circle around {names}, and an arrow from {_xy(mark['tail'])} to {_xy(mark['head'])}: "
+                    f"move each by ({op['dx']}, {op['dy']}).")  # fmt: skip
+        if op["kind"] == "remove":
+            how = f'with "{note}" written' if note else "crossed out"
+            return f"Circle around {names}, {how}: remove each."
+        x0, y0, x1, y1 = _union([get_layer(scene, i) for i in op["ids"]])
+        moves = ", ".join(f"{e['id']} by ({e['dx']}, {e['dy']})" for e in expand(op, scene) if e["op"] == "move")
+        return (f'Circle around {names} with "{note}" written: scale the group to {op["percent"]}% about its center '
+                f"{_xy(((x0 + x1) / 2, (y0 + y1) / 2))}: resize each to {op['percent']}%"
+                + (f" and move {moves}." if moves else "."))  # fmt: skip
     label = get_layer(scene, op["id"])["label"]
     shape = (mark or {}).get("shape")
     if shape:
@@ -627,13 +788,17 @@ def planned_policy(episode: dict):
         if step == 0:
             return _call("inspect_scene", {}, "call_0")
         if step == 1:
-            marks = episode.get("marks") or [None] * len(episode["edits"])
-            plan = " ".join(
-                _describe(op, episode["scene"], mark) for op, mark in zip(episode["edits"], marks, strict=True)
-            )
+            steps = episode.get("steps") or episode["edits"]
+            marks = episode.get("marks") or [None] * len(steps)
+            plan = " ".join(_describe(op, episode["scene"], mark) for op, mark in zip(steps, marks, strict=True))
             return _call("apply_patches", {"ops": episode["edits"]}, "call_1", plan)
+
+        def labels(op):
+            ids = op["ids"] if op["op"] == "group" else [op["id"]]
+            return " and the ".join(get_layer(episode["scene"], i)["label"] for i in ids)
+
         done = ", ".join(
-            f"{verbs[op['op']]} the {get_layer(episode['scene'], op['id'])['label']}" for op in episode["edits"]
+            f"{verbs[op.get('kind', op['op'])]} the {labels(op)}" for op in episode.get("steps") or episode["edits"]
         )
         return {"role": "assistant", "content": f"Done: {done}."}
 
