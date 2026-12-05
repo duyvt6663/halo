@@ -216,6 +216,19 @@ GENERATORS = {
         "messy": True,
         "group_share": 0.3,
     },
+    # v4 adds text, colour and style edits and text added on empty spots, on rich designs, under tool API 2 (markup).
+    4: {
+        "counts": (2, 3, 3, 2, 1),
+        "kinds": (28, 27, 15, 30),
+        "box_jitter": 0.5,
+        "plan_points": True,
+        "messy": True,
+        "group_share": 0.2,
+        "markup_share": 0.55,
+        "add_share": 0.15,
+        "api": 2,
+        "markup_kinds": (20, 16, 12, 6, 6, 4, 6, 12),
+    },
 }
 
 
@@ -286,6 +299,8 @@ def _union(layers: list[dict]) -> tuple[float, float, float, float]:
 def expand(step: dict, scene: dict) -> list[dict]:
     """The per-layer edits of one gesture. A group gesture (generator v3) applies to each circled layer: the same move,
     removal, or a scale about the group's center (each layer resized, and its center moved away from the group's)."""
+    if step["op"] == "markup":
+        return step["edits"]
     if step["op"] != "group":
         return [step]
     if step["kind"] == "move":
@@ -363,13 +378,17 @@ def _percent_note(percent: int, rng: Random) -> str:
     return rng.choice(forms)
 
 
-def _note_spot(scene: dict, rect, width: float, height: float, avoid: list) -> tuple[float, float]:
+def _note_spot(
+    scene: dict, rect, width: float, height: float, avoid: list, rng: Random | None = None
+) -> tuple[float, float]:
     """The top-left corner for a handwritten note beside rect (right, left, below or above), on the canvas and clear of
     the other gestures (and of text layers) when it can be."""
     x0, y0, x1, y1 = rect
     gap = 0.012 * max(scene["width"], scene["height"])
     spots = [(x1 + gap, (y0 + y1 - height) / 2), (x0 - gap - width, (y0 + y1 - height) / 2),
              ((x0 + x1 - width) / 2, y1 + gap), ((x0 + x1 - width) / 2, y0 - gap - height)]  # fmt: skip
+    if rng is not None:  # v4 writes notes on any side; v3 always tried the right first
+        rng.shuffle(spots)
     text = [_box(layer) for layer in scene["layers"] if layer["kind"] == "text"]
     for blocked in (avoid + text, avoid):
         for x, y in spots:
@@ -433,6 +452,12 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
             color, width = strokes.pen(rng, long_side)
         font = rng.choice(("futural", "scripts"))
         text_height = rng.uniform(0.035, 0.06) * long_side
+        if op["op"] == "markup":
+            from . import markup  # noqa: PLC0415
+
+            notes.append(f"{op['kind'].replace('_', ' ')} on {op.get('id', 'an empty spot')}")
+            marks.append(markup.draw(pen, scene, op, (text_height, font, color, width), rng, avoid))
+            continue
         if op["op"] == "group":
             notes.append(f"circle around {len(op['ids'])} layers ({', '.join(op['ids'])}): {op['kind']} them")
             marks.append(_draw_group(pen, scene, op, (text_height, font, color, width), rng, avoid))
@@ -538,6 +563,10 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
 
 def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     """The area a gesture's strokes cover, so two gestures in one request never cross."""
+    if op["op"] == "markup":
+        from . import markup  # noqa: PLC0415
+
+        return markup.footprint(scene, op)
     if op["op"] == "group":
         feet = [_footprint(scene, each) for each in expand(op, scene)]
         x0, y0 = min(f[0] for f in feet), min(f[1] for f in feet)
@@ -570,16 +599,51 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
     count = edits or rng.choices(range(1, len(gen["counts"]) + 1), weights=gen["counts"])[0]
     pool = _candidates(design)
     rng.shuffle(pool)
+    if gen.get("markup_share"):  # text edits also reach texts that overlap other layers; only markup applies to them
+        extra = [
+            layer for layer in design["layers"] if layer["editable"] and layer["kind"] == "text" and layer not in pool
+        ]
+        rng.shuffle(extra)
+        pool = pool + [{**layer, "_markup_only": True} for layer in extra]
     ops, used = [], set()
+    if gen.get("api") == 2 and not design.get("rich"):
+        raise ValueError("generator v4 needs rich designs: crello.iter_designs(..., rich=True)")
+    if gen.get("add_share") and rng.random() < gen["add_share"]:
+        from . import markup  # noqa: PLC0415
+
+        step = markup.sample_add(design, rng)
+        if step is not None:
+            ops.append(step)
     for layer in pool:
         if len(ops) == count:
             break
         if layer["id"] in used:
             continue
         op = None
+        if gen.get("markup_share") and rng.random() < gen["markup_share"]:
+            from . import markup  # noqa: PLC0415
+
+            for _ in range(3):  # word edits need a text Tesseract could place: try other kinds before giving up
+                kind = rng.choices(markup.TEXT_KINDS, weights=gen["markup_kinds"])[0]
+                op = markup.sample(design, layer, kind, rng)
+                if op is not None:
+                    break
+            if op is not None and (
+                any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops)
+                or sum(len(expand(each, design)) for each in [*ops, op]) > 8
+            ):
+                op = None
+            if op is not None:
+                ops.append(op)
+                used |= {op["id"], op.get("source", op["id"])}
+                continue
+        if layer.get("_markup_only"):
+            continue
         if gen.get("group_share") and rng.random() < gen["group_share"]:  # v1 and v2 draw no number here
             kind = rng.choices(("move", "resize", "remove"), weights=(4, 3, 3))[0]
-            op = _sample_group(design, layer, [p for p in pool if p["id"] not in used], kind, rng)
+            op = _sample_group(
+                design, layer, [p for p in pool if p["id"] not in used and not p.get("_markup_only")], kind, rng
+            )
             if op is not None and (
                 any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops)
                 or sum(len(expand(each, design)) for each in [*ops, op]) > 8
@@ -591,7 +655,9 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
                 continue
         for _ in range(3 if gen.get("messy") else 1):  # v3 tries other kinds before giving a layer up
             kind = rng.choices(("move", "resize", "remove", "swap"), weights=gen["kinds"])[0]
-            op = _sample_op(design, layer, kind, [p for p in pool if p["id"] not in used], rng)
+            op = _sample_op(
+                design, layer, kind, [p for p in pool if p["id"] not in used and not p.get("_markup_only")], rng
+            )
             if op is not None and not any(
                 _crosses(_footprint(design, op), _footprint(design, other)) for other in ops
             ):
@@ -616,6 +682,7 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
         "instruction": instruction,
         "edits": [edit for op in ops for edit in expand(op, design)],
         "steps": ops if gen.get("messy") else None,  # v3: one item per gesture; a group gesture holds several edits
+        "api": gen.get("api", 1),
         "gestures": notes,
         "marks": marks if gen["plan_points"] else None,
     }
@@ -623,6 +690,10 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
 
 def grade(episode: dict, scene: dict | None) -> dict:
     """Each edit within tolerance, and every other layer exactly as it was."""
+    if episode.get("api", 1) == 2:
+        from . import markup  # noqa: PLC0415
+
+        return markup.grade(episode, scene)
     expected = apply_ops(episode["scene"], episode["edits"])
     original = episode["scene"]
     tolerance = POSITION_TOLERANCE * max(original["width"], original["height"])
@@ -668,13 +739,23 @@ def user_message(episode: dict) -> dict:
     }
 
 
+def _api(episode: dict) -> tuple:
+    """The system prompt, tools, inspect_scene and apply_ops an episode is played with: API 1, or markup's API 2."""
+    if episode.get("api", 1) == 2:
+        from . import markup  # noqa: PLC0415
+
+        return markup.SYSTEM_PROMPT, markup.TOOLS, markup.inspect_scene, markup.apply_ops
+    return SYSTEM_PROMPT, TOOLS, inspect_scene, apply_ops
+
+
 def play(episode: dict, policy, max_calls: int = 6) -> dict:
     """Run a policy: inspect_scene and apply_patches act on a draft; a reply ends the request and keeps it."""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, user_message(episode)]
+    prompt, tools, inspect, apply = _api(episode)
+    messages = [{"role": "system", "content": prompt}, user_message(episode)]
     draft, calls, errors = episode["scene"], 0, 0
     final = None
     for _ in range(max_calls):
-        message = policy(messages, TOOLS)
+        message = policy(messages, tools)
         messages.append(message)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
@@ -688,11 +769,11 @@ def play(episode: dict, policy, max_calls: int = 6) -> dict:
                 if len(tool_calls) > 1:
                     raise ValueError("Make one tool call per message.")
                 if name == "inspect_scene":
-                    observation = inspect_scene(draft)
+                    observation = inspect(draft)
                 elif name == "apply_patches":
                     if not isinstance(arguments, dict) or set(arguments) != {"ops"}:
                         raise ValueError('Pass {"ops": [...]}.')
-                    draft = apply_ops(draft, arguments["ops"])
+                    draft = apply(draft, arguments["ops"])
                     observation = {"ok": True, "applied": len(arguments["ops"])}
                 else:
                     raise ValueError("Use inspect_scene or apply_patches.")
@@ -726,6 +807,10 @@ def _xy(point) -> str:
 def _describe(op: dict, scene: dict, mark: dict | None = None) -> str:
     """One gesture of the plan. With its drawn points (generator v2), the plan says where the gesture starts and ends,
     in image pixels, before the edit it reads (I15)."""
+    if op["op"] == "markup":
+        from . import markup  # noqa: PLC0415
+
+        return markup.describe(op, scene, mark)
     if op["op"] == "group":
         names = ", ".join(f"the {get_layer(scene, i)['label']} ({i})" for i in op["ids"])
         note = mark.get("note")
@@ -797,9 +882,12 @@ def planned_policy(episode: dict):
             ids = op["ids"] if op["op"] == "group" else [op["id"]]
             return " and the ".join(get_layer(episode["scene"], i)["label"] for i in ids)
 
-        done = ", ".join(
-            f"{verbs[op.get('kind', op['op'])]} the {labels(op)}" for op in episode.get("steps") or episode["edits"]
-        )
+        def said(op):
+            if op["op"] == "markup":
+                return f'added "{op["text"]}"' if op["kind"] == "add_text" else f"edited the {labels(op)}"
+            return f"{verbs[op.get('kind', op['op'])]} the {labels(op)}"
+
+        done = ", ".join(said(op) for op in episode.get("steps") or episode["edits"])
         return {"role": "assistant", "content": f"Done: {done}."}
 
     return respond
@@ -817,6 +905,7 @@ def eval_record(episode: dict) -> dict:
         "image_url": image_data_url(episode["image"]),
         "scene": _without_pixels(episode["scene"]),
         "edits": episode["edits"],
+        **({"api": 2} if episode.get("api", 1) == 2 else {}),
     }
 
 
@@ -834,4 +923,4 @@ def training_row(episode: dict) -> dict:
             ]
             message = {**message, "content": content}
         messages.append(message)
-    return {"id": episode["id"], "messages": json.dumps(messages), "tools": json.dumps(TOOLS)}
+    return {"id": episode["id"], "messages": json.dumps(messages), "tools": json.dumps(_api(episode)[1])}
