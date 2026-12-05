@@ -6,7 +6,7 @@ import unittest
 
 from PIL import Image
 
-from .tasks import apply_ops, build_episode, get_layer, grade, inspect_scene, planned_policy, play
+from .tasks import apply_ops, build_episode, expand, get_layer, grade, inspect_scene, planned_policy, play
 
 
 def _png(color):
@@ -105,5 +105,28 @@ def test_generator_v3_draws_the_varied_marks_and_the_reference_still_passes():
         assert grade(episode, played["scene"])["success"], episode["edits"]
         shapes |= {mark["shape"] for mark in episode["marks"]}
         counts.add(len(episode["edits"]))
-    assert {"curved arrow", "circle and arrow", "corner marks", "circle and note", "line through", "scribble"} <= shapes
+    assert {
+        "curved arrow",
+        "circle and arrow",
+        "corner marks",
+        "circle and note",
+        "line through",
+        "scribble",
+    } <= shapes
     assert max(counts) >= 3
+
+
+def test_generator_v3_group_gestures_edit_every_circled_layer():
+    groups = 0
+    for index in range(200):
+        episode = build_episode(_design(), index, 7, version=3)
+        if episode is None:
+            continue
+        assert [e for step in episode["steps"] for e in expand(step, episode["scene"])] == episode["edits"]
+        for step in episode["steps"]:
+            if step["op"] == "group":
+                groups += 1
+                assert len(step["ids"]) >= 2
+        played = play(episode, planned_policy(episode))
+        assert grade(episode, played["scene"])["success"]
+    assert groups > 0
