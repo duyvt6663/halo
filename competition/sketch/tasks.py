@@ -4,11 +4,25 @@ import base64
 import io
 import json
 import math
-from copy import deepcopy
 from random import Random
 
-from . import strokes
+from . import markup, strokes
 from .crello import compose
+from .scene import (  # noqa: F401 - re-exported: callers import these from tasks
+    FIELDS,
+    POSITION_TOLERANCE,
+    SIZE_TOLERANCE,
+    _box,
+    _center,
+    _crosses,
+    _note_spot,
+    _on_canvas,
+    _overlap,
+    _xy,
+    apply_ops,
+    get_layer,
+    inspect_scene,
+)
 
 SYSTEM_PROMPT = (
     "You edit a layered design from the user's freehand sketch. The image shows the design with pen strokes on top. "
@@ -57,14 +71,6 @@ TOOLS = [
         },
     },
 ]
-FIELDS = {
-    "move": {"op", "id", "dx", "dy"},
-    "resize": {"op", "id", "percent"},
-    "remove": {"op", "id"},
-    "swap": {"op", "id", "with"},
-}
-POSITION_TOLERANCE = 0.03  # of the canvas's long side
-SIZE_TOLERANCE = 0.12
 INSTRUCTIONS = (
     "Apply my sketch.",
     "Make the changes I marked.",
@@ -73,81 +79,6 @@ INSTRUCTIONS = (
     "Do what my pen marks say.",
     "Can you apply these edits?",
 )
-
-
-def get_layer(scene: dict, layer_id: str) -> dict | None:
-    return next((layer for layer in scene["layers"] if layer["id"] == layer_id), None)
-
-
-def _center(layer: dict) -> tuple[float, float]:
-    return layer["x"] + layer["width"] / 2, layer["y"] + layer["height"] / 2
-
-
-def apply_ops(scene: dict, ops: object) -> dict:
-    """Return the edited scene, or raise ValueError and leave it unchanged."""
-    if not isinstance(ops, list) or not 1 <= len(ops) <= 8:
-        raise ValueError("Pass ops as a list of 1 to 8 edits.")
-    result = deepcopy(scene)
-    for number, op in enumerate(ops, start=1):
-        try:
-            if not isinstance(op, dict) or op.get("op") not in FIELDS or set(op) != FIELDS[op["op"]]:
-                raise ValueError("use exactly the fields of one move, resize, remove or swap")
-            layer = get_layer(result, op["id"])
-            if layer is None or not layer["editable"]:
-                raise ValueError(f"{op['id']} is not an editable layer; call inspect_scene")
-            if any(type(op[key]) is not int for key in ("dx", "dy", "percent") if key in op):
-                raise ValueError("use integers")
-            if op["op"] == "move":
-                layer["x"] += op["dx"]
-                layer["y"] += op["dy"]
-            elif op["op"] == "resize":
-                if not 20 <= op["percent"] <= 400:
-                    raise ValueError("resize percent must be 20 to 400")
-                cx, cy = _center(layer)
-                layer["width"] = max(1, round(layer["width"] * op["percent"] / 100))
-                layer["height"] = max(1, round(layer["height"] * op["percent"] / 100))
-                layer["x"], layer["y"] = round(cx - layer["width"] / 2), round(cy - layer["height"] / 2)
-            elif op["op"] == "remove":
-                result["layers"].remove(layer)
-            else:
-                other = get_layer(result, op["with"])
-                if other is None or not other["editable"] or other is layer:
-                    raise ValueError(f"{op['with']} is not another editable layer")
-                (ax, ay), (bx, by) = _center(layer), _center(other)
-                layer["x"], layer["y"] = round(bx - layer["width"] / 2), round(by - layer["height"] / 2)
-                other["x"], other["y"] = round(ax - other["width"] / 2), round(ay - other["height"] / 2)
-        except ValueError as error:
-            raise ValueError(f"Edit {number}: {error}. No edit was applied.") from None
-    return result
-
-
-def inspect_scene(scene: dict) -> dict:
-    return {
-        "width": scene["width"],
-        "height": scene["height"],
-        "layers": [
-            {key: layer[key] for key in ("id", "kind", "label", "x", "y", "width", "height")}
-            for layer in scene["layers"]
-            if layer["editable"]
-        ],
-    }
-
-
-def _box(layer: dict) -> tuple[int, int, int, int]:
-    return layer["x"], layer["y"], layer["x"] + layer["width"], layer["y"] + layer["height"]
-
-
-def _overlap(a: dict, b: dict) -> float:
-    ax0, ay0, ax1, ay1 = _box(a)
-    bx0, by0, bx1, by1 = _box(b)
-    inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
-    return inter / max(1, min(a["width"] * a["height"], b["width"] * b["height"]))
-
-
-def _on_canvas(layer: dict, scene: dict, share: float = 0.9) -> bool:
-    x0, y0, x1, y1 = _box(layer)
-    inside = max(0, min(x1, scene["width"]) - max(x0, 0)) * max(0, min(y1, scene["height"]) - max(y0, 0))
-    return inside >= share * layer["width"] * layer["height"]
 
 
 def _candidates(scene: dict) -> list[dict]:
@@ -223,7 +154,7 @@ GENERATORS = {
         "box_jitter": 0.5,
         "plan_points": True,
         "messy": True,
-        "group_share": 0.2,
+        "group_share": 0.35,
         "markup_share": 0.55,
         "add_share": 0.15,
         "api": 2,
@@ -321,7 +252,39 @@ def expand(step: dict, scene: dict) -> list[dict]:
     return ops
 
 
-def _sample_group(scene: dict, seed: dict, pool: list[dict], kind: str, rng: Random) -> dict | None:
+GROUP_RING = (1.4, 1.48)  # v4's group circles: radii as multiples of the group's half sides
+
+
+def _share_in_ellipse(box, center, rx: float, ry: float, steps: int = 8) -> float:
+    """The share of box (sampled on a grid) inside the ellipse."""
+    x0, y0, x1, y1 = box
+    inside = 0
+    for i in range(steps):
+        for j in range(steps):
+            x, y = x0 + (x1 - x0) * (i + 0.5) / steps, y0 + (y1 - y0) * (j + 0.5) / steps
+            inside += ((x - center[0]) / max(rx, 1)) ** 2 + ((y - center[1]) / max(ry, 1)) ** 2 <= 1
+    return inside / steps**2
+
+
+def _ring_holds(scene: dict, group: list[dict]) -> bool:
+    """v4: whatever circle GROUP_RING draws, every member is (90%) inside it and no other editable layer is (10%)
+    inside it. Slack covers the pen's wobble, a lifted-and-restarted stroke and the stroke's own width."""
+    x0, y0, x1, y1 = _union(group)
+    center, hw, hh = ((x0 + x1) / 2, (y0 + y1) / 2), (x1 - x0) / 2, (y1 - y0) / 2
+    slack = 3 * round(max(scene["width"], scene["height"]) * 0.011)
+    low, high = GROUP_RING
+    if any(_share_in_ellipse(_box(m), center, hw * low + 6 - slack, hh * low + 6 - slack) < 0.9 for m in group):
+        return False
+    return not any(
+        _share_in_ellipse(_box(other), center, hw * high + 6 + slack, hh * high + 6 + slack) > 0.1
+        for other in scene["layers"]
+        if other["editable"] and all(other["id"] != m["id"] for m in group)
+    )
+
+
+def _sample_group(
+    scene: dict, seed: dict, pool: list[dict], kind: str, rng: Random, strict: bool = False
+) -> dict | None:
     """A group gesture: seed and its nearest free layers (2 to 4 in all), circled together, with no other editable
     layer inside the circle; the edit keeps every member on the canvas."""
     area = scene["width"] * scene["height"]
@@ -341,7 +304,7 @@ def _sample_group(scene: dict, seed: dict, pool: list[dict], kind: str, rng: Ran
         if any(other not in trial and _inside_share(other, box) > 0.1 for other in editable):
             continue
         group = trial
-    if len(group) < 2:
+    if len(group) < 2 or (strict and not _ring_holds(scene, group)):
         return None
     ids = [layer["id"] for layer in group]
     long_side = max(scene["width"], scene["height"])
@@ -378,27 +341,6 @@ def _percent_note(percent: int, rng: Random) -> str:
     return rng.choice(forms)
 
 
-def _note_spot(
-    scene: dict, rect, width: float, height: float, avoid: list, rng: Random | None = None
-) -> tuple[float, float]:
-    """The top-left corner for a handwritten note beside rect (right, left, below or above), on the canvas and clear of
-    the other gestures (and of text layers) when it can be."""
-    x0, y0, x1, y1 = rect
-    gap = 0.012 * max(scene["width"], scene["height"])
-    spots = [(x1 + gap, (y0 + y1 - height) / 2), (x0 - gap - width, (y0 + y1 - height) / 2),
-             ((x0 + x1 - width) / 2, y1 + gap), ((x0 + x1 - width) / 2, y0 - gap - height)]  # fmt: skip
-    if rng is not None:  # v4 writes notes on any side; v3 always tried the right first
-        rng.shuffle(spots)
-    text = [_box(layer) for layer in scene["layers"] if layer["kind"] == "text"]
-    for blocked in (avoid + text, avoid):
-        for x, y in spots:
-            on_canvas = x >= 4 and y >= 4 and x + width <= scene["width"] - 4 and y + height <= scene["height"] - 4
-            if on_canvas and not any(_crosses((x, y, x + width, y + height), other) for other in blocked):
-                return x, y
-    x, y = spots[0]
-    return min(max(4, x), scene["width"] - width - 4), min(max(4, y), scene["height"] - height - 4)
-
-
 def _write_note(pen, scene: dict, rect, text: str, style: tuple, rng: Random, avoid: list) -> None:
     """Handwrite text beside rect; style is (text height, font, pen color, pen width)."""
     height, font, color, width = style
@@ -412,7 +354,7 @@ def _draw_group(pen, scene: dict, op: dict, style: tuple, rng: Random, avoid: li
     _, _, color, width = style
     box = _union([get_layer(scene, i) for i in op["ids"]])
     gx, gy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-    rx, ry = strokes.circle(pen, box, color, width, rng)
+    rx, ry = strokes.circle(pen, box, color, width, rng, op.get("ring"))
     ring = (gx - rx, gy - ry, gx + rx, gy + ry)
     if op["kind"] == "move":
         angle = math.atan2(op["dy"], op["dx"])
@@ -435,7 +377,18 @@ def _draw_group(pen, scene: dict, op: dict, style: tuple, rng: Random, avoid: li
     return {"shape": "group circle and note", "note": text}
 
 
-def _draw_v3(scene: dict, ops: list[dict], rng: Random):
+class NoInk(ValueError):
+    """A gesture left no ink on the canvas (v4 checks each one), so its edit can't be read from the image."""
+
+
+def _inked(overlay, before: int) -> int:
+    now = sum(overlay.getchannel("A").histogram()[1:])
+    if now <= before:
+        raise NoInk("a gesture drew nothing on the canvas")
+    return now
+
+
+def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False):
     """Generator v3: the same exact edits, drawn the many ways people mark them up. Moves are straight or strongly
     curved arrows, or a circle around the layer with an arrow leaving it; resizes are boxes, corner marks, or a circle
     with the size written beside it; removes are crosses, lines through, scribbles, or a circle with "delete" written;
@@ -446,15 +399,16 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
     color, width = strokes.pen(rng, long_side)
     feet = [_footprint(scene, op) for op in ops]
     notes, marks = [], []
+    inked = 0
     for number, op in enumerate(ops):
+        if check_ink and number:
+            inked = _inked(layer_img, inked)  # the previous gesture's ink
         avoid = feet[:number] + feet[number + 1 :]
         if rng.random() < 0.25:
             color, width = strokes.pen(rng, long_side)
         font = rng.choice(("futural", "scripts"))
         text_height = rng.uniform(0.035, 0.06) * long_side
         if op["op"] == "markup":
-            from . import markup  # noqa: PLC0415
-
             notes.append(f"{op['kind'].replace('_', ' ')} on {op.get('id', 'an empty spot')}")
             marks.append(markup.draw(pen, scene, op, (text_height, font, color, width), rng, avoid))
             continue
@@ -556,6 +510,8 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
                 strokes.write(pen, "swap", spot, text_height, color, width, rng, font)
                 marks.append({"shape": shape, "note": "swap"})
             notes.append(f"{shape} between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
+    if check_ink and ops:
+        _inked(layer_img, inked)
     image = compose(scene).convert("RGBA")
     image.alpha_composite(layer_img)
     return image.convert("RGB"), notes, marks
@@ -564,8 +520,6 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random):
 def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     """The area a gesture's strokes cover, so two gestures in one request never cross."""
     if op["op"] == "markup":
-        from . import markup  # noqa: PLC0415
-
         return markup.footprint(scene, op)
     if op["op"] == "group":
         feet = [_footprint(scene, each) for each in expand(op, scene)]
@@ -588,10 +542,6 @@ def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     return x0 - pad, y0 - pad, x1 + pad, y1 + pad
 
 
-def _crosses(a, b) -> bool:
-    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
-
-
 def build_episode(design: dict, index: int, seed: int, edits: int | None = None, version: int = 1) -> dict | None:
     """One request on one design: 1 to 3 gestures (1 to 5 in generator v3) on distinct layers, an image, and the reference edits."""
     gen = GENERATORS[version]
@@ -609,8 +559,6 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
     if gen.get("api") == 2 and not design.get("rich"):
         raise ValueError("generator v4 needs rich designs: crello.iter_designs(..., rich=True)")
     if gen.get("add_share") and rng.random() < gen["add_share"]:
-        from . import markup  # noqa: PLC0415
-
         step = markup.sample_add(design, rng)
         if step is not None:
             ops.append(step)
@@ -621,8 +569,6 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
             continue
         op = None
         if gen.get("markup_share") and rng.random() < gen["markup_share"]:
-            from . import markup  # noqa: PLC0415
-
             for _ in range(3):  # word edits need a text Tesseract could place: try other kinds before giving up
                 kind = rng.choices(markup.TEXT_KINDS, weights=gen["markup_kinds"])[0]
                 op = markup.sample(design, layer, kind, rng)
@@ -641,9 +587,17 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
             continue
         if gen.get("group_share") and rng.random() < gen["group_share"]:  # v1 and v2 draw no number here
             kind = rng.choices(("move", "resize", "remove"), weights=(4, 3, 3))[0]
+            strict = gen.get("api") == 2  # v4: the drawn circle must hold the group and nothing else
             op = _sample_group(
-                design, layer, [p for p in pool if p["id"] not in used and not p.get("_markup_only")], kind, rng
+                design,
+                layer,
+                [p for p in pool if p["id"] not in used and not p.get("_markup_only")],
+                kind,
+                rng,
+                strict,
             )
+            if op is not None and strict:
+                op["ring"] = GROUP_RING
             if op is not None and (
                 any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops)
                 or sum(len(expand(each, design)) for each in [*ops, op]) > 8
@@ -671,7 +625,13 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
         used |= {op["id"], op.get("with", op["id"])}
     if not ops:
         return None  # a design with no editable layer that fits a gesture
-    image, notes, marks = _draw_v3(design, ops, rng) if gen.get("messy") else _draw(design, ops, rng, version)
+    if gen.get("messy"):
+        try:
+            image, notes, marks = _draw_v3(design, ops, rng, check_ink=gen.get("api") == 2)
+        except NoInk:
+            return None  # v4: a mark fell off the canvas
+    else:
+        image, notes, marks = _draw(design, ops, rng, version)
     instruction = rng.choice(INSTRUCTIONS_V3 if gen.get("messy") else INSTRUCTIONS)
     return {
         "id": f"{design['id']}-{index}",
@@ -691,8 +651,6 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
 def grade(episode: dict, scene: dict | None) -> dict:
     """Each edit within tolerance, and every other layer exactly as it was."""
     if episode.get("api", 1) == 2:
-        from . import markup  # noqa: PLC0415
-
         return markup.grade(episode, scene)
     expected = apply_ops(episode["scene"], episode["edits"])
     original = episode["scene"]
@@ -742,8 +700,6 @@ def user_message(episode: dict) -> dict:
 def _api(episode: dict) -> tuple:
     """The system prompt, tools, inspect_scene and apply_ops an episode is played with: API 1, or markup's API 2."""
     if episode.get("api", 1) == 2:
-        from . import markup  # noqa: PLC0415
-
         return markup.SYSTEM_PROMPT, markup.TOOLS, markup.inspect_scene, markup.apply_ops
     return SYSTEM_PROMPT, TOOLS, inspect_scene, apply_ops
 
@@ -800,16 +756,10 @@ def _call(name: str, arguments: dict, call_id: str, content: str | None = None) 
     }
 
 
-def _xy(point) -> str:
-    return f"({round(point[0])}, {round(point[1])})"
-
-
 def _describe(op: dict, scene: dict, mark: dict | None = None) -> str:
     """One gesture of the plan. With its drawn points (generator v2), the plan says where the gesture starts and ends,
     in image pixels, before the edit it reads (I15)."""
     if op["op"] == "markup":
-        from . import markup  # noqa: PLC0415
-
         return markup.describe(op, scene, mark)
     if op["op"] == "group":
         names = ", ".join(f"the {get_layer(scene, i)['label']} ({i})" for i in op["ids"])

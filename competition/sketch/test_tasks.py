@@ -214,3 +214,167 @@ def test_generator_v4_reference_passes_and_plays_under_api2():
         assert grade(episode, played["scene"])["success"], episode["edits"]
         kinds |= {step.get("kind", step["op"]) for step in episode["steps"]}
     assert {"color", "add_text", "bold", "case"} <= kinds
+
+
+def _word_cache(tmp_path, monkeypatch):
+    """A word cache for the rich fixture's two texts, with OCR switched off, isolated from other tests."""
+    import hashlib  # noqa: PLC0415
+
+    from . import markup  # noqa: PLC0415
+
+    design = _rich_design()
+    cache = {}
+    for layer in design["layers"]:
+        if layer["kind"] != "text":
+            continue
+        cursor, words = 4.0, []
+        for word in layer["text"].split():
+            width = 9.0 * len(word)
+            words.append([word, cursor, 20.0, cursor + width, 48.0, 101])
+            cursor += width + 6
+        cache[hashlib.sha1(layer["image"] + f"{layer['width']}x{layer['height']}".encode()).hexdigest()] = words
+    (tmp_path / "wordboxes.json").write_text(json.dumps(cache))
+    monkeypatch.setattr(markup, "_WORDS_CACHE", None)
+    monkeypatch.setattr(markup, "_SAVE_PATH", None)
+    markup.use_word_cache(tmp_path / "wordboxes.json", tmp_path / "saved.json")
+
+    def no_ocr(_layer):
+        raise OSError("no Tesseract in this test")
+
+    monkeypatch.setattr(markup, "_ocr", no_ocr)
+    return design, cache
+
+
+def test_word_edits_mark_the_words_they_change(tmp_path, monkeypatch):
+    design, cache = _word_cache(tmp_path, monkeypatch)
+    seen = set()
+    for index in range(400):
+        episode = build_episode(_rich_design(), index, 11, version=4)
+        if episode is None:
+            continue
+        for step in episode["steps"]:
+            if step["op"] != "markup" or not step["kind"].startswith("text_"):
+                continue
+            seen.add(step["kind"])
+            layer = get_layer(design, step["id"])
+            tokens = layer["text"].split()
+            boxes = [(layer["x"] + w[1], layer["y"] + w[2], layer["x"] + w[3], layer["y"] + w[4])
+                     for w in next(v for k, v in cache.items() if [x[0] for x in v] == tokens)]  # fmt: skip
+            got = " ".join(step["edits"][0]["text"].split())
+            if step["kind"] == "text_insert":
+                k = tokens.index(step["after"])
+                want = tokens[: k + 1] + step["new"].split() + tokens[k + 1 :]
+                right = boxes[k + 1][0] if k + 1 < len(boxes) else boxes[k][2] + 100
+                assert boxes[k][2] <= step["at"][0] <= right
+            else:
+                old = step["old"].split()
+                i = next(i for i in range(len(tokens)) if tokens[i : i + len(old)] == old)
+                span = boxes[i : i + len(old)]
+                assert step["box"] == (span[0][0], min(b[1] for b in span), span[-1][2], max(b[3] for b in span))
+                middle = [] if step["kind"] == "text_delete" else step["new"].split()
+                want = tokens[:i] + middle + tokens[i + len(old) :]
+            assert got == " ".join(want), (step, got)
+    assert seen == {"text_delete", "text_replace", "text_insert"}
+
+
+def test_word_cache_miss_fails_loudly_and_empty_reads_are_kept(tmp_path, monkeypatch):
+    import pytest  # noqa: PLC0415
+
+    from . import markup  # noqa: PLC0415
+
+    monkeypatch.setattr(markup, "_WORDS_CACHE", None)
+    markup.use_word_cache(tmp_path / "none.json", tmp_path / "saved.json")
+    layer = next(lay for lay in _rich_design()["layers"] if lay["kind"] == "text")
+
+    def broken(_layer):
+        raise RuntimeError("tesseract timed out")
+
+    monkeypatch.setattr(markup, "_ocr", broken)
+    with pytest.raises(RuntimeError, match="wordboxes.json"):
+        markup.word_boxes(layer)
+    calls = []
+    monkeypatch.setattr(markup, "_ocr", lambda _layer: calls.append(1) or [])
+    assert markup.word_boxes(layer) is None and markup.word_boxes(layer) is None
+    assert calls == [1]
+
+
+def test_added_text_ids_are_never_reused():
+    from .markup import apply_ops as apply2  # noqa: PLC0415
+
+    scene = _rich_design()
+    for op in (
+        {"op": "add_text", "text": "a", "x": 100, "y": 600},
+        {"op": "add_text", "text": "b", "x": 300, "y": 600},
+    ):
+        scene = apply2(scene, [op])
+    scene = apply2(scene, [{"op": "remove", "id": "T1"}])
+    scene = apply2(scene, [{"op": "add_text", "text": "c", "x": 500, "y": 600}])
+    ids = [layer["id"] for layer in scene["layers"] if layer["id"].startswith("T")]
+    assert ids == ["T2", "T3"]
+    moved = apply2(scene, [{"op": "move", "id": "T2", "dx": 10, "dy": 0}])
+    assert get_layer(moved, "T3") == get_layer(scene, "T3")
+
+
+def test_malformed_op_is_refused_not_crashed():
+    import pytest  # noqa: PLC0415
+
+    from .markup import apply_ops as apply2  # noqa: PLC0415
+
+    scene = _rich_design()
+    good = {"op": "move", "id": "L4", "dx": 10, "dy": 0}
+    for apply in (apply_ops, apply2):
+        for bad in ({"op": []}, {"op": {}}, {"op": None}):
+            with pytest.raises(ValueError, match="Edit 2"):
+                apply(scene, [good, bad])
+
+
+def test_v4_drops_requests_with_a_mark_that_left_no_ink(monkeypatch):
+    from . import markup  # noqa: PLC0415
+
+    monkeypatch.setattr(markup, "draw", lambda *_args: {"shape": "nothing"})
+    for index in range(150):
+        episode = build_episode(_rich_design(), index, 3, version=4)
+        assert episode is None or not any(step["op"] == "markup" for step in episode["steps"])
+
+
+def test_v4_group_circle_holds_the_group_and_nothing_else():
+    from .tasks import _ring_holds  # noqa: PLC0415
+
+    scene = _rich_design()
+    a, b, c = (get_layer(scene, i) for i in ("L2", "L3", "L6"))
+    between = {**c, "x": 300, "y": 80, "width": 120, "height": 50}
+    assert not _ring_holds({**scene, "layers": [a, b, between]}, [a, b])
+    assert _ring_holds({**scene, "layers": [a, b, {**c, "y": 700}]}, [a, b])
+
+
+def test_build_data_refuses_v4_under_api1_and_publishes_atomically(tmp_path, monkeypatch):
+    import sys  # noqa: PLC0415
+
+    import pytest  # noqa: PLC0415
+
+    from . import build_data  # noqa: PLC0415
+
+    sentinel = tmp_path / "eval-v4.jsonl"
+    sentinel.write_text("kept\n")
+    monkeypatch.setattr(
+        sys, "argv", ["build_data", "--out", str(tmp_path), "--eval-only", "--eval-version", "4", "--eval-api", "1"]
+    )
+    with pytest.raises(SystemExit):
+        build_data.main()
+    assert sentinel.read_text() == "kept\n"
+
+    def failing():
+        yield "first\n"
+        raise RuntimeError("build failed")
+
+    with pytest.raises(RuntimeError):
+        build_data._publish(sentinel, failing())
+    assert sentinel.read_text() == "kept\n" and list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_mix_keeps_an_unterminated_last_replay_row():
+    from . import build_data  # noqa: PLC0415
+
+    row = json.dumps({"id": "r", "messages": json.dumps([]), "tools": "[]"}) + "\n"
+    mix = build_data._mix([row], '{"id": "a"}\n{"id": "b"}', 0)
+    assert len(mix) == 3 and all(json.loads(line) for line in mix)
