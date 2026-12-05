@@ -93,3 +93,17 @@ def test_generator_v2_plans_name_the_drawn_points_and_the_reference_still_passes
             if op["op"] in ("move", "resize", "swap"):
                 assert " from (" in plan and ") to (" in plan
     assert {"move", "resize"} <= seen
+
+
+def test_generator_v3_draws_the_varied_marks_and_the_reference_still_passes():
+    shapes, counts = set(), set()
+    for index in range(120):
+        episode = build_episode(_design(), index, 42, version=3)
+        if episode is None:
+            continue
+        played = play(episode, planned_policy(episode))
+        assert grade(episode, played["scene"])["success"], episode["edits"]
+        shapes |= {mark["shape"] for mark in episode["marks"]}
+        counts.add(len(episode["edits"]))
+    assert {"curved arrow", "circle and arrow", "corner marks", "circle and note", "line through", "scribble"} <= shapes
+    assert max(counts) >= 3
