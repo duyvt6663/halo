@@ -139,6 +139,10 @@ def main() -> None:
                         help="tool API of the test episodes (default: 2 for generator v4, else 1); "
                              "--eval-version 1 --eval-api 2 writes eval-v1-api2.jsonl, the frozen requests under API 2")  # fmt: skip
     parser.add_argument("--eval-only", action="store_true", help="write the test episodes only")
+    parser.add_argument("--exclude", type=Path, action="append", default=[],
+                        help="a test file whose designs to leave out: with a new --seed, fresh test items on designs that "
+                             "test never used (competition/sketch/fresh_items.sh)")  # fmt: skip
+    parser.add_argument("--eval-file", type=Path, default=None, help="where to write the test episodes")
     parser.add_argument("--replay", type=Path, default=None,
                         help="with --version 4: write train-v4-mix.jsonl with these general replay rows")  # fmt: skip
     args = parser.parse_args()
@@ -178,11 +182,16 @@ def main() -> None:
 
         markup.use_word_cache(cache, cache.with_name("wordboxes-part-eval.json"))
     name = "eval" if args.eval_version == 1 and eval_api == 1 else f"eval-v{args.eval_version}"
-    eval_path = args.out / f"{name}{'-api2' if eval_api == 2 and args.eval_version < 4 else ''}.jsonl"
+    eval_path = (
+        args.eval_file or args.out / f"{name}{'-api2' if eval_api == 2 and args.eval_version < 4 else ''}.jsonl"
+    )
+    used = {json.loads(line)["id"].rsplit("-", 1)[0] for path in args.exclude for line in path.open() if line.strip()}
     records = []
     for shard in TEST_SHARDS:
         path = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
         for design in iter_designs(path, rich=eval_api == 2):
+            if design["id"] in used:
+                continue
             episode = build_episode(design, 0, args.seed + 1000, version=args.eval_version)
             if episode is None:
                 continue
