@@ -24,6 +24,7 @@ shuffled with the seed.
 import argparse
 import hashlib
 import json
+import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -90,6 +91,28 @@ def _merge_caches(cache: Path) -> None:
     cache.write_text(json.dumps(merged, sort_keys=True), encoding="utf-8")
 
 
+def _publish(path: Path, lines) -> None:
+    """Write lines to a temporary sibling, then replace path with it, so a failed or overlapping build never leaves a
+    truncated file where a finished one was."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(line)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _mix(rows: list[str], replay: str, seed: int) -> list[str]:
+    """The v4 mix: the generic rows as Muse rows, and every nonempty replay row (one per line, the last one too),
+    shuffled with the seed."""
+    mix = [json.dumps(to_muse(json.loads(line))) + "\n" for line in rows]
+    mix += [line.strip() + "\n" for line in replay.splitlines() if line.strip()]
+    Random(seed).shuffle(mix)
+    return mix
+
+
 def _sha(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -120,6 +143,10 @@ def main() -> None:
                         help="with --version 4: write train-v4-mix.jsonl with these general replay rows")  # fmt: skip
     args = parser.parse_args()
     api, eval_api = _api(args.version, args.api), _api(args.eval_version, args.eval_api)
+    if (args.version == 4 and api == 1 and not args.eval_only) or (args.eval_version == 4 and eval_api == 1):
+        parser.error("generator v4 needs tool API 2 (its text, colour and style edits don't exist in API 1)")
+    if args.replay and args.version != 4:
+        parser.error("--replay builds the v4 mix; use it with --version 4")
     suffix = ("" if args.version == 1 else f"-v{args.version}") + ("-api2" if api == 2 and args.version < 4 else "")
     if api == 2 and args.version < 4 and not suffix.startswith("-v"):
         suffix = "-v1" + suffix
@@ -131,46 +158,42 @@ def main() -> None:
     from .crello import iter_designs  # noqa: PLC0415
     from .tasks import build_episode, eval_record  # noqa: PLC0415
 
-    lines, rows = [], 0
+    rows = 0
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
     written = []
     if not args.eval_only:
         lines = _build(args.per_design, args.seed, args.version, api, cache)
-        with plain_path.open("w", encoding="utf-8") as plain, muse_path.open("w", encoding="utf-8") as muse:
-            for line in lines:
-                plain.write(line)
-                muse.write(json.dumps(to_muse(json.loads(line))) + "\n")
-                rows += 1
+        _publish(plain_path, lines)
+        _publish(muse_path, (json.dumps(to_muse(json.loads(line))) + "\n" for line in lines))
+        rows = len(lines)
         written += [plain_path, muse_path]
         if args.version == 4 and args.replay:
             old = _build(1, args.seed, 2, 2, cache)  # generator v2's requests, played under API 2
-            mix = [json.dumps(to_muse(json.loads(line))) + "\n" for line in lines + old]
-            mix += args.replay.read_text(encoding="utf-8").splitlines(keepends=True)
-            Random(args.seed).shuffle(mix)
+            mix = _mix(lines + old, args.replay.read_text(encoding="utf-8"), args.seed)
             mix_path = args.out / "train-v4-mix.jsonl"
-            mix_path.write_text("".join(mix), encoding="utf-8")
+            _publish(mix_path, mix)
             written.append(mix_path)
     if eval_api == 2:
         from . import markup  # noqa: PLC0415
 
         markup.use_word_cache(cache, cache.with_name("wordboxes-part-eval.json"))
-    made = 0
     name = "eval" if args.eval_version == 1 and eval_api == 1 else f"eval-v{args.eval_version}"
     eval_path = args.out / f"{name}{'-api2' if eval_api == 2 and args.eval_version < 4 else ''}.jsonl"
-    with eval_path.open("w", encoding="utf-8") as out:
-        for shard in TEST_SHARDS:
-            path = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
-            for design in iter_designs(path, rich=eval_api == 2):
-                episode = build_episode(design, 0, args.seed + 1000, version=args.eval_version)
-                if episode is None:
-                    continue
-                episode["api"] = eval_api
-                out.write(json.dumps(eval_record(episode)) + "\n")
-                made += 1
-                if made >= args.eval_count:
-                    break
-            if made >= args.eval_count:
+    records = []
+    for shard in TEST_SHARDS:
+        path = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
+        for design in iter_designs(path, rich=eval_api == 2):
+            episode = build_episode(design, 0, args.seed + 1000, version=args.eval_version)
+            if episode is None:
+                continue
+            episode["api"] = eval_api
+            records.append(json.dumps(eval_record(episode)) + "\n")
+            if len(records) >= args.eval_count:
                 break
+        if len(records) >= args.eval_count:
+            break
+    _publish(eval_path, records)
+    made = len(records)
     if eval_api == 2:
         markup.save_word_cache()
     if api == 2 or eval_api == 2:

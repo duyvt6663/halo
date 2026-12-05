@@ -217,11 +217,17 @@ def arrow_v3(draw, start, end, color, width, rng: Random, bend: float | None = N
     _any_head(draw, end, path[-6], color, width, rng)
 
 
-def lasso_path(rect, rng: Random) -> tuple[list[tuple[float, float]], float, float]:
-    """A loose loop around rect; returns the path and its two radii."""
+def lasso_path(
+    rect, rng: Random, scale: tuple[float, float] | None = None
+) -> tuple[list[tuple[float, float]], float, float]:
+    """A loose loop around rect; returns the path and its two radii. scale bounds both radii as multiples of rect's
+    half sides (v4's group circles pass a wider range, so the whole of every corner layer is inside)."""
     x0, y0, x1, y1 = rect
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    rx, ry = (x1 - x0) / 2 * rng.uniform(1.15, 1.35) + 6, (y1 - y0) / 2 * rng.uniform(1.15, 1.4) + 6
+    if scale is None:
+        rx, ry = (x1 - x0) / 2 * rng.uniform(1.15, 1.35) + 6, (y1 - y0) / 2 * rng.uniform(1.15, 1.4) + 6
+    else:
+        rx, ry = (x1 - x0) / 2 * rng.uniform(*scale) + 6, (y1 - y0) / 2 * rng.uniform(*scale) + 6
     start = rng.uniform(0, math.tau)
     sweep = math.tau * rng.uniform(1.0, 1.15)
     path = [
@@ -230,8 +236,8 @@ def lasso_path(rect, rng: Random) -> tuple[list[tuple[float, float]], float, flo
     return path, rx, ry
 
 
-def circle(draw, rect, color, width, rng: Random) -> tuple[float, float]:
-    path, rx, ry = lasso_path(rect, rng)
+def circle(draw, rect, color, width, rng: Random, scale: tuple[float, float] | None = None) -> tuple[float, float]:
+    path, rx, ry = lasso_path(rect, rng, scale)
     hand(draw, _wobble(path, rng, width * 0.8), color, width, rng)
     return rx, ry
 

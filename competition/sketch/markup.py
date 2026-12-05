@@ -32,8 +32,12 @@ from copy import deepcopy
 from pathlib import Path
 from random import Random
 
+from PIL import Image, ImageDraw, ImageFont, ImageStat
+
 from . import strokes
-from .crello import _element
+from .crello import _element, compose
+from .scene import POSITION_TOLERANCE, SIZE_TOLERANCE, _box, _center, _note_spot, _xy, get_layer
+from .scene import apply_ops as apply_v1
 
 API = 2
 CSS_COLORS = {
@@ -167,8 +171,6 @@ def inspect_scene(scene: dict) -> dict:
 
 
 def _text_image(text: str, width: int, height: int, color: str) -> bytes:
-    from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
-
     image = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
     font = ImageFont.load_default(size=max(8, int(height * 0.8)))
     ImageDraw.Draw(image).text((width / 2, height / 2), text, fill=color, font=font, anchor="mm")
@@ -184,15 +186,12 @@ def _label(text: str) -> str:
 
 def apply_ops(scene: dict, ops: object) -> dict:
     """API 2's apply_patches: return the edited scene, or raise ValueError and leave it unchanged."""
-    from .tasks import apply_ops as apply_v1  # noqa: PLC0415
-    from .tasks import get_layer  # noqa: PLC0415
-
     if not isinstance(ops, list) or not 1 <= len(ops) <= 8:
         raise ValueError("Pass ops as a list of 1 to 8 edits.")
     result = deepcopy(scene)
     for number, op in enumerate(ops, start=1):
         try:
-            if not isinstance(op, dict) or op.get("op") not in FIELDS:
+            if not isinstance(op, dict) or not isinstance(op.get("op"), str) or op["op"] not in FIELDS:
                 raise ValueError("use one of move, resize, remove, swap, text, add_text, color or style")
             need, optional = FIELDS[op["op"]]
             if not need <= set(op) <= need | optional or (optional and not set(op) & optional):
@@ -215,7 +214,8 @@ def apply_ops(scene: dict, ops: object) -> dict:
                 long_side = max(result["width"], result["height"])
                 height = round(0.045 * long_side)
                 width = round(min(len(op["text"]) * 0.55 * height + height, result["width"] * 0.9))
-                number_of = sum(1 for layer in result["layers"] if layer["id"].startswith("T")) + 1
+                taken = [int(layer["id"][1:]) for layer in result["layers"] if re.fullmatch(r"T[0-9]+", layer["id"])]
+                number_of = max(taken, default=0) + 1  # never reuse an ID, even after a lower one was removed
                 result["layers"].append({
                     "id": f"T{number_of}", "kind": "text", "label": _label(op["text"]),
                     "x": op["x"] - width // 2, "y": op["y"] - height // 2, "width": width, "height": height,
@@ -281,7 +281,6 @@ def _norm(text: str) -> str:
 
 
 def _same(want: dict, got: dict, tolerance: float, size_tolerance: float) -> bool:
-    from .tasks import _center  # noqa: PLC0415
 
     (wx, wy), (gx, gy) = _center(want), _center(got)
     if ((wx - gx) ** 2 + (wy - gy) ** 2) ** 0.5 > tolerance:
@@ -303,8 +302,6 @@ def _same(want: dict, got: dict, tolerance: float, size_tolerance: float) -> boo
 def grade(episode: dict, scene: dict | None) -> dict:
     """Each edit within tolerance (position and size as in API 1, text equal up to case and spacing, colour within
     COLOR_PASS, style exact; an added text within ADD_TOLERANCE of its spot), and every other layer as it was."""
-    from .tasks import POSITION_TOLERANCE, SIZE_TOLERANCE, _center, get_layer  # noqa: PLC0415
-
     original = episode["scene"]
     expected = apply_ops(original, episode["edits"])
     long_side = max(original["width"], original["height"])
@@ -383,8 +380,7 @@ def _tokens(text: str) -> list[tuple[str, int, int]]:
 
 def _ocr(layer: dict) -> list[list]:
     """Tesseract's words in the layer's image at its size, as [word, x0, y0, x1, y1, line] in layer pixels."""
-    import pytesseract  # noqa: PLC0415
-    from PIL import Image  # noqa: PLC0415
+    import pytesseract  # noqa: PLC0415 - optional: only a build without a complete wordboxes.json reads text
 
     art = _element(layer["image"]).resize((layer["width"], layer["height"]))
     ink = Image.new("L", art.size, 255)
@@ -392,7 +388,7 @@ def _ocr(layer: dict) -> list[list]:
     scale = 3
     data = pytesseract.image_to_data(
         ink.resize((ink.width * scale, ink.height * scale), Image.LANCZOS),
-        output_type=pytesseract.Output.DICT, config="--psm 6",
+        output_type=pytesseract.Output.DICT, config="--psm 6", timeout=30,
     )  # fmt: skip
     words = []
     for i, word in enumerate(data["text"]):
@@ -412,9 +408,12 @@ def word_boxes(layer: dict) -> list[dict] | None:
     cache = _load_cache()
     if key not in cache:
         try:
-            cache[key] = _ocr(layer)
-        except Exception:  # noqa: BLE001 - no Tesseract here: no word-level edits for this layer
-            return None
+            cache[key] = _ocr(layer)  # an empty reading is cached as [] too
+        except Exception as error:  # noqa: BLE001 - re-raised with what to do about it
+            raise RuntimeError(
+                f"Tesseract could not read the words of layer {layer['id']} (word cache key {key}): {error!r}. "
+                "Install a working Tesseract (and pytesseract), or build with a complete wordboxes.json in --out."
+            ) from error
     read = cache[key]
     tokens = _tokens(layer["text"])
     clean = lambda s: re.sub(r"[^0-9a-z]", "", s.casefold())  # noqa: E731
@@ -541,10 +540,6 @@ def _style_step(layer: dict, kind: str, fields: dict) -> dict:
 
 def sample_add(scene: dict, rng: Random) -> dict | None:
     """Add text: a phrase written on the calmest of a few empty spots (or written elsewhere with an arrow to it)."""
-    from PIL import ImageStat  # noqa: PLC0415
-
-    from .crello import compose  # noqa: PLC0415
-
     long_side = max(scene["width"], scene["height"])
     phrase = rng.choice(PHRASES)
     height = rng.uniform(0.04, 0.06) * long_side
@@ -586,8 +581,6 @@ def sample_add(scene: dict, rng: Random) -> dict | None:
 
 def footprint(scene: dict, step: dict) -> tuple[float, float, float, float]:
     """The area a gesture and its notes may cover."""
-    from .tasks import _box, get_layer  # noqa: PLC0415
-
     long_side = max(scene["width"], scene["height"])
     pad = 0.07 * long_side
     if step["kind"] == "add_text":
@@ -623,7 +616,6 @@ def _underline(draw, box, color, width, rng, gap=0.0, wavy=False):
 
 
 def _note(pen, scene, near, text, style, rng, avoid, above=False):
-    from .tasks import _note_spot  # noqa: PLC0415
 
     height, font, color, width = style
     w = strokes.text_width(text, height, font)
@@ -655,8 +647,6 @@ def _pad(box, k):
 
 def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, avoid: list) -> dict:
     """Draw one text, colour or style gesture; return its mark (shape and any note) for the plan."""
-    from .tasks import _box, get_layer  # noqa: PLC0415
-
     height, font, color, width = style
     kind = step["kind"]
     if kind == "add_text":
@@ -771,10 +761,15 @@ def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, avoid: list) -
             _underline(pen, whole, color, width, rng)
             _note(pen, scene, whole, "B", style, rng, avoid)
             return {"shape": "underline", "note": "B"}
-        if kind == "align" and rng.random() < 0.4:
-            x0, y0, x1, y1 = whole
-            cy, gap = (y0 + y1) / 2, 0.02 * max(scene["width"], scene["height"])
-            length = 0.06 * max(scene["width"], scene["height"])
+        x0, y0, x1, y1 = whole
+        gap, length = 0.02 * max(scene["width"], scene["height"]), 0.06 * max(scene["width"], scene["height"])
+        room = {  # arrows (and their heads) and the bar must land on the canvas, or the mark isn't drawn at all
+            "center": x0 - gap - length - width * 5 >= 4 and x1 + gap + length + width * 5 <= scene["width"] - 4,
+            "left": x0 - gap - width * 2 >= 4,
+            "right": x1 + gap + width * 2 <= scene["width"] - 4,
+        }  # fmt: skip
+        if kind == "align" and room[fields["align"]] and rng.random() < 0.4:
+            cy = (y0 + y1) / 2
             if fields["align"] == "center":
                 strokes.arrow_v3(pen, (x0 - gap - length, cy), (x0 - gap, cy), color, width, rng, 0.0)
                 strokes.arrow_v3(pen, (x1 + gap + length, cy), (x1 + gap, cy), color, width, rng, 0.0)
@@ -819,8 +814,6 @@ def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, avoid: list) -
         _note(pen, scene, near, step["name"], style, rng, avoid)
         return {"shape": shape, "note": step["name"]}
     if how == "swatch":
-        from .tasks import _note_spot  # noqa: PLC0415
-
         side = 0.05 * max(scene["width"], scene["height"])
         x, y = _note_spot(scene, whole, side, side, avoid, rng)
         blob = (x, y, x + side, y + side)
@@ -846,8 +839,6 @@ def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, avoid: list) -
 
 def describe(step: dict, scene: dict, mark: dict) -> str:
     """One gesture of the plan: what was drawn, then the edit it means."""
-    from .tasks import _xy, get_layer  # noqa: PLC0415
-
     edit = step["edits"][0]
     shape, note = mark["shape"], mark.get("note")
     written = f' with "{note}" written' if note else ""
