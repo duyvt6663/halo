@@ -7,7 +7,8 @@
 #   bash competition/sketch/eval.sh --adapter <dir or HF repo> --seed 1
 #
 # Options: --model (default meta-models/Muse-Glimmer-30B), --revision, --adapter, --seed (default 0),
-# --episodes (default competition/sketch/data/eval.jsonl, downloaded by competition/sketch/get_data.sh when missing),
+# --episodes (default competition/sketch/data/v4/eval-v4.jsonl; files under competition/sketch/data are downloaded by
+# competition/sketch/get_data.sh when missing; competition/sketch/data/eval.jsonl is v1 to v3's test under API 1),
 # --count (default 200), --out (default outputs/sketch-eval). The last line printed is the result as JSON.
 set -euo pipefail
 
@@ -15,7 +16,7 @@ MODEL="meta-models/Muse-Glimmer-30B"
 REVISION="1297fd7dfeac4598948a5d15886968435c81c2b7"
 ADAPTER=""
 SEED=0
-EPISODES="competition/sketch/data/eval.jsonl"
+EPISODES="competition/sketch/data/v4/eval-v4.jsonl"
 COUNT=200
 OUT="outputs/sketch-eval"
 PORT="${PORT:-8000}"
@@ -31,8 +32,8 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-if [ ! -f "$EPISODES" ] && [ "$EPISODES" = "competition/sketch/data/eval.jsonl" ]; then
-  bash competition/sketch/get_data.sh
+if [ ! -f "$EPISODES" ]; then
+  case "$EPISODES" in competition/sketch/data/*) bash competition/sketch/get_data.sh --eval ;; esac
 fi
 [ -f "$EPISODES" ] || { echo "no $EPISODES: run bash competition/sketch/get_data.sh first" >&2; exit 2; }
 mkdir -p "$OUT"
