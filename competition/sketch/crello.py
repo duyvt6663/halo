@@ -1,6 +1,8 @@
 """Real layered designs from Crello (cyberagent/crello, CDLA-Permissive-2.0), loaded and recomposited with Pillow."""
 
 import io
+import re
+from collections import Counter
 from collections.abc import Iterator
 
 from PIL import Image
@@ -23,6 +25,9 @@ COLUMNS = [
     "image",
     "text",
 ]
+# Generator v4 also reads each layer's colours and type style (rich designs).
+RICH_COLUMNS = ["color", "font_bold", "font_italic", "text_line", "text_color", "text_align", "capitalize"]
+ALIGN = {1: "left", 2: "center", 3: "right"}
 
 
 def _label(kind: str, text: str) -> str:
@@ -38,8 +43,35 @@ def _inside_share(x, y, w, h, cw, ch) -> float:
     return (ix * iy) / max(1.0, w * h)
 
 
-def design_from_row(row: dict) -> dict | None:
-    """A design with integer layer boxes on a canvas whose long side is 768 px, or None when unsuitable."""
+def _hex(rgba: str) -> str | None:
+    match = re.match(r"rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)", rgba or "")
+    return "#{:02x}{:02x}{:02x}".format(*(int(v) for v in match.groups())) if match else None
+
+
+def _rich(row: dict, index: int, kind: str) -> dict:
+    """A text layer's full text, colour (the most common character colour), bold and italic (most characters),
+    alignment, capitals flag and line count; a graphic's fill colours."""
+    if kind == "text":
+        colors = [c for c in (_hex(v) for v in row["text_color"][index] or []) if c]
+        bold, italic = row["font_bold"][index] or [], row["font_italic"][index] or []
+        return {
+            "text": row["text"][index] or "",
+            "color": Counter(colors).most_common(1)[0][0] if colors else "#000000",
+            "bold": sum(bold) * 2 > len(bold),
+            "italic": sum(italic) * 2 > len(italic),
+            "align": ALIGN.get(row["text_align"][index], "left"),
+            "caps": bool(row["capitalize"][index]),
+            "lines": max(row["text_line"][index] or [0]) + 1,
+        }
+    if kind == "graphic":
+        colors = [c for c in (_hex(v) for v in row["color"][index] or []) if c]
+        return {"colors": list(dict.fromkeys(colors))} if colors else {}
+    return {}
+
+
+def design_from_row(row: dict, rich: bool = False) -> dict | None:
+    """A design with integer layer boxes on a canvas whose long side is 768 px, or None when unsuitable. Rich designs
+    also carry each layer's text, colours and type style (generator v4)."""
     cw, ch = float(row["canvas_width"]), float(row["canvas_height"])
     if not 0.5 <= cw / ch <= 2.0 or any(abs(a or 0) > 0.5 for a in row["angle"]):
         return None
@@ -69,22 +101,25 @@ def design_from_row(row: dict) -> dict | None:
                 "opacity": float(row["opacity"][index] if row["opacity"][index] is not None else 1.0),
                 "editable": movable,
                 "image": image["bytes"],
+                **(_rich(row, index, kind) if rich else {}),
             }
         )
         editable += movable
     if not 3 <= editable <= 12:
         return None
-    return {"id": row["id"], "title": row["title"], "width": width, "height": height, "layers": layers}
+    design = {"id": row["id"], "title": row["title"], "width": width, "height": height, "layers": layers}
+    return {**design, "rich": True} if rich else design
 
 
-def iter_designs(path: str, limit: int | None = None) -> Iterator[dict]:
+def iter_designs(path: str, limit: int | None = None, rich: bool = False) -> Iterator[dict]:
     # Only data preparation reads parquet; the vLLM evaluation image has no pyarrow.
     import pyarrow.parquet as pq  # noqa: PLC0415
 
     count = 0
-    for batch in pq.ParquetFile(path).iter_batches(batch_size=32, columns=COLUMNS):
+    columns = COLUMNS + RICH_COLUMNS if rich else COLUMNS
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=32, columns=columns):
         for row in batch.to_pylist():
-            design = design_from_row(row)
+            design = design_from_row(row, rich)
             if design is None:
                 continue
             yield design

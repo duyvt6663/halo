@@ -8,6 +8,17 @@ Deterministic: the same seed gives the same files byte for byte. Training design
 writes train.jsonl (the generic rows: plan text in the content of the apply_patches turn), train-muse.jsonl (the same
 rows for Muse Glimmer, whose template drops the content of a tool-call turn, so the plan moves to reasoning_content)
 and eval.jsonl (200 test episodes).
+
+Generator v4 (text, colour and style edits) plays its requests under tool API 2 on rich designs (markup.py). Its word
+edits need each text's word positions, which Tesseract reads once per text image; wordboxes.json in --out keeps them,
+and a build that finds it there reuses it, so the same file gives the same rows without Tesseract:
+
+    python -m competition.sketch.build_data --out competition/sketch/data --version 4 --eval-version 4 \
+        --replay competition/sketch/data/replay.jsonl
+
+writes train-v4.jsonl and train-muse-v4.jsonl, eval-v4.jsonl (the frozen test designs with v4 marks), and
+train-v4-mix.jsonl: v4's Muse rows, generator v2's rows played under API 2 (one per design), and the replay rows,
+shuffled with the seed.
 """
 
 import argparse
@@ -16,6 +27,7 @@ import json
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from random import Random
 
 TRAIN_SHARDS = (0, 2, 3, 4, 5, 6, 7, 8, 9, 10)  # shard 1 was held out for local previews
 TEST_SHARDS = (0, 1)
@@ -31,20 +43,51 @@ def to_muse(row: dict) -> dict:
     return {**row, "messages": json.dumps(messages)}
 
 
-def _shard(shard: int, per_design: int, seed: int, version: int = 1) -> list[str]:
+def _api(version: int, api: int | None) -> int:
+    return api or (2 if version >= 4 else 1)
+
+
+def _shard(
+    shard: int, per_design: int, seed: int, version: int = 1, api: int = 1, cache: str | None = None
+) -> list[str]:
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
     from .crello import iter_designs  # noqa: PLC0415
     from .tasks import build_episode, training_row  # noqa: PLC0415
 
+    if api == 2:
+        from . import markup  # noqa: PLC0415
+
+        markup.use_word_cache(Path(cache), Path(cache).with_name(f"wordboxes-part-{shard}-v{version}.json"))
     path = hf_hub_download("cyberagent/crello", f"data/train-{shard:05d}-of-00031.parquet", repo_type="dataset")
     lines = []
-    for design in iter_designs(path):
+    for design in iter_designs(path, rich=api == 2):
         for index in range(per_design):
             episode = build_episode(design, index, seed, version=version)
             if episode is not None:
+                episode["api"] = api
                 lines.append(json.dumps(training_row(episode)) + "\n")
+    if api == 2:
+        markup.save_word_cache()
     return lines
+
+
+def _build(per_design: int, seed: int, version: int, api: int, cache: Path) -> list[str]:
+    with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
+        n = len(TRAIN_SHARDS)
+        parts = pool.map(
+            _shard, TRAIN_SHARDS, [per_design] * n, [seed] * n, [version] * n, [api] * n, [str(cache)] * n
+        )
+        return [line for lines in parts for line in lines]
+
+
+def _merge_caches(cache: Path) -> None:
+    """Fold the per-shard word caches into cache, so the next build reads them all."""
+    merged = json.loads(cache.read_text(encoding="utf-8")) if cache.exists() else {}
+    for part in sorted(cache.parent.glob("wordboxes-part-*.json")):
+        merged.update(json.loads(part.read_text(encoding="utf-8")))
+        part.unlink()
+    cache.write_text(json.dumps(merged, sort_keys=True), encoding="utf-8")
 
 
 def _sha(path: Path) -> str:
@@ -61,53 +104,80 @@ def main() -> None:
     parser.add_argument("--per-design", type=int, default=3)
     parser.add_argument("--eval-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--version", type=int, default=1, choices=(1, 2, 3),
-                        help="generator version of the training rows; the test episodes are always generator v1")  # fmt: skip
-    parser.add_argument("--eval-version", type=int, default=1, choices=(1, 2, 3),
-                        help="generator of the test episodes: 1 is the frozen test set (eval.jsonl); 3 writes eval-v3.jsonl, "
-                             "the same test designs with messier, human-like marks")  # fmt: skip
+    parser.add_argument(
+        "--version", type=int, default=1, choices=(1, 2, 3, 4), help="generator version of the training rows"
+    )
+    parser.add_argument("--api", type=int, default=None, choices=(1, 2),
+                        help="tool API the training rows are played under (default: 2 for generator v4, else 1)")  # fmt: skip
+    parser.add_argument("--eval-version", type=int, default=1, choices=(1, 2, 3, 4),
+                        help="generator of the test episodes: 1 is the frozen test set (eval.jsonl); 3 and 4 write "
+                             "eval-v3.jsonl and eval-v4.jsonl, the same test designs with messier, human-like marks")  # fmt: skip
+    parser.add_argument("--eval-api", type=int, default=None, choices=(1, 2),
+                        help="tool API of the test episodes (default: 2 for generator v4, else 1); "
+                             "--eval-version 1 --eval-api 2 writes eval-v1-api2.jsonl, the frozen requests under API 2")  # fmt: skip
     parser.add_argument("--eval-only", action="store_true", help="write the test episodes only")
+    parser.add_argument("--replay", type=Path, default=None,
+                        help="with --version 4: write train-v4-mix.jsonl with these general replay rows")  # fmt: skip
     args = parser.parse_args()
-    suffix = "" if args.version == 1 else f"-v{args.version}"
+    api, eval_api = _api(args.version, args.api), _api(args.eval_version, args.eval_api)
+    suffix = ("" if args.version == 1 else f"-v{args.version}") + ("-api2" if api == 2 and args.version < 4 else "")
+    if api == 2 and args.version < 4 and not suffix.startswith("-v"):
+        suffix = "-v1" + suffix
     args.out.mkdir(parents=True, exist_ok=True)
+    cache = args.out / "wordboxes.json"
 
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
     from .crello import iter_designs  # noqa: PLC0415
     from .tasks import build_episode, eval_record  # noqa: PLC0415
 
-    parts = []
-    if not args.eval_only:
-        with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
-            n = len(TRAIN_SHARDS)
-            parts = list(pool.map(_shard, TRAIN_SHARDS, [args.per_design] * n, [args.seed] * n, [args.version] * n))
-    rows = 0
+    lines, rows = [], 0
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
+    written = []
     if not args.eval_only:
+        lines = _build(args.per_design, args.seed, args.version, api, cache)
         with plain_path.open("w", encoding="utf-8") as plain, muse_path.open("w", encoding="utf-8") as muse:
-            for lines in parts:
-                for line in lines:
-                    plain.write(line)
-                    muse.write(json.dumps(to_muse(json.loads(line))) + "\n")
-                    rows += 1
+            for line in lines:
+                plain.write(line)
+                muse.write(json.dumps(to_muse(json.loads(line))) + "\n")
+                rows += 1
+        written += [plain_path, muse_path]
+        if args.version == 4 and args.replay:
+            old = _build(1, args.seed, 2, 2, cache)  # generator v2's requests, played under API 2
+            mix = [json.dumps(to_muse(json.loads(line))) + "\n" for line in lines + old]
+            mix += args.replay.read_text(encoding="utf-8").splitlines(keepends=True)
+            Random(args.seed).shuffle(mix)
+            mix_path = args.out / "train-v4-mix.jsonl"
+            mix_path.write_text("".join(mix), encoding="utf-8")
+            written.append(mix_path)
+    if eval_api == 2:
+        from . import markup  # noqa: PLC0415
+
+        markup.use_word_cache(cache, cache.with_name("wordboxes-part-eval.json"))
     made = 0
-    eval_path = args.out / ("eval.jsonl" if args.eval_version == 1 else f"eval-v{args.eval_version}.jsonl")
+    name = "eval" if args.eval_version == 1 and eval_api == 1 else f"eval-v{args.eval_version}"
+    eval_path = args.out / f"{name}{'-api2' if eval_api == 2 and args.eval_version < 4 else ''}.jsonl"
     with eval_path.open("w", encoding="utf-8") as out:
         for shard in TEST_SHARDS:
             path = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
-            for design in iter_designs(path):
+            for design in iter_designs(path, rich=eval_api == 2):
                 episode = build_episode(design, 0, args.seed + 1000, version=args.eval_version)
                 if episode is None:
                     continue
+                episode["api"] = eval_api
                 out.write(json.dumps(eval_record(episode)) + "\n")
                 made += 1
                 if made >= args.eval_count:
                     break
             if made >= args.eval_count:
                 break
+    if eval_api == 2:
+        markup.save_word_cache()
+    if api == 2 or eval_api == 2:
+        _merge_caches(cache)
+        written.append(cache)
     report = {"train_rows": rows, "eval_episodes": made}
-    written = [eval_path] if args.eval_only else [plain_path, muse_path, eval_path]
-    report.update({p.name: _sha(p) for p in written})
+    report.update({p.name: _sha(p) for p in [*written, eval_path]})
     sys.stdout.write(json.dumps(report) + "\n")
 
 
