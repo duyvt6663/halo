@@ -107,8 +107,13 @@ def gallery(args: argparse.Namespace) -> None:
 def showcase(args: argparse.Namespace) -> None:
     """Draw the demo screen for one evaluation episode from recorded base and adapter runs."""
     design_id = args.id.rsplit("-", 1)[0]
-    design = next(d for d in iter_designs(args.parquet) if d["id"] == design_id)
-    episode = build_episode(design, int(args.id.rsplit("-", 1)[1]), args.seed)
+    if args.wordboxes:  # generator v4's word edits: the word positions the episode was built with
+        from . import markup  # noqa: PLC0415
+
+        markup.use_word_cache(args.wordboxes, args.out.with_suffix(".wordboxes.json"))
+    designs = iter_designs(args.parquet, rich=args.version >= 4)
+    design = next(d for d in designs if d["id"] == design_id)
+    episode = build_episode(design, int(args.id.rsplit("-", 1)[1]), args.seed, version=args.version)
     base = next(json.loads(line) for line in args.base.open(encoding="utf-8") if json.loads(line)["id"] == args.id)
     if args.adapter:
         record = next(
@@ -222,6 +227,8 @@ def main() -> None:
     command.add_argument("--parquet", required=True, help="the Crello test shard the episode came from")
     command.add_argument("--id", required=True, help="an evaluation episode id")
     command.add_argument("--seed", type=int, default=1042, help="the seed prepare used for evaluation episodes")
+    command.add_argument("--version", type=int, default=1, choices=(1, 2, 3, 4), help="the episodes' generator")
+    command.add_argument("--wordboxes", type=Path, help="generator v4: the word-box cache (data/v4/wordboxes.json)")
     command.add_argument("--base", type=Path, required=True, help="the base model's eval-*.jsonl")
     command.add_argument("--adapter", type=Path, help="the adapter's eval-*.jsonl")
     command.add_argument("--adapter-note", default="LoRA SFT, recorded run")

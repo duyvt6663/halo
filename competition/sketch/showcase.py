@@ -3,10 +3,12 @@
 import base64
 import io
 import json
+from copy import deepcopy
 from html import escape
 
-from PIL import ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
+from . import markup
 from .crello import compose
 from .tasks import apply_ops, get_layer, grade
 
@@ -38,19 +40,79 @@ def _outline(image, layer: dict, color, label: str):
     draw.text((x0 + 7, y1 + 5), label, fill=(255, 255, 255), font=font)
 
 
+STYLE_FIELDS = ("text", "color", "bold", "italic", "caps", "align")
+FONTS = {  # (bold, italic) -> TrueType names tried in order; Pillow's own font when none is installed
+    (False, False): ("DejaVuSans.ttf", "Arial.ttf", "Helvetica.ttc"),
+    (True, False): ("DejaVuSans-Bold.ttf", "Arial Bold.ttf", "Arial.ttf"),
+    (False, True): ("DejaVuSans-Oblique.ttf", "Arial Italic.ttf", "Arial.ttf"),
+    (True, True): ("DejaVuSans-BoldOblique.ttf", "Arial Bold Italic.ttf", "Arial.ttf"),
+}
+
+
+def _font(bold: bool, italic: bool, size: int):
+    for name in FONTS[bold, italic]:
+        for path in (name, f"/System/Library/Fonts/Supplemental/{name}", f"/usr/share/fonts/truetype/dejavu/{name}"):
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+    return ImageFont.load_default(size=size)
+
+
+def _restyled(layer: dict) -> bytes:
+    """A text layer drawn again from its fields, so a changed text, colour or style shows in the picture. Only for
+    this demo screen: the model never sees it, and the stand-in typeface is not the design's."""
+    text = layer.get("text") or ""
+    text = text.upper() if layer.get("caps") else text
+    lines = text.split("\n") or [""]
+    width, height = max(1, layer["width"]), max(1, layer["height"])
+    size = max(8, int(height / max(1, len(lines)) * 0.8))
+    while size > 8:
+        font = _font(bool(layer.get("bold")), bool(layer.get("italic")), size)
+        if max(font.getlength(line) for line in lines) <= width:
+            break
+        size -= 2
+    font = _font(bool(layer.get("bold")), bool(layer.get("italic")), size)
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    step = height / len(lines)
+    anchor, x = {"left": ("lm", 0), "right": ("rm", width)}.get(layer.get("align") or "center", ("mm", width / 2))
+    for index, line in enumerate(lines):
+        draw.text((x, step * (index + 0.5)), line, fill=layer.get("color") or "#000000", font=font, anchor=anchor)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _shown(original: dict, scene: dict) -> dict:
+    """The scene with every text layer whose words, colour or style changed drawn again."""
+    before = {layer["id"]: layer for layer in original["layers"]}
+    scene = deepcopy(scene)
+    for layer in scene["layers"]:
+        old = before.get(layer["id"])
+        if layer.get("kind") == "text" and old and any(layer.get(k) != old.get(k) for k in STYLE_FIELDS):
+            layer["image"] = _restyled(layer)
+    return scene
+
+
 def marked_result(episode: dict, scene: dict | None, good: bool) -> tuple:
     """The re-rendered design with each gesture's outcome outlined; returns the image and the check results."""
     shown = scene or episode["scene"]
-    image = compose(shown).convert("RGB")
-    expected = apply_ops(episode["scene"], episode["edits"])
+    image = compose(_shown(episode["scene"], shown) if scene else shown).convert("RGB")
+    apply = markup.apply_ops if episode.get("api", 1) == 2 else apply_ops
+    expected = apply(episode["scene"], episode["edits"])
     result = grade(episode, scene)
+    original = {layer["id"] for layer in episode["scene"]["layers"]}
+    added = iter([layer["id"] for layer in expected["layers"] if layer["id"] not in original])  # add_text, in order
     targets = set()
     for op, ok in zip(episode["edits"], result["edits"], strict=True):
-        ids = [op["id"]] + ([op["with"]] if "with" in op else [])
+        ids = [next(added, "")] if op["op"] == "add_text" else [op["id"]] + ([op["with"]] if "with" in op else [])
         targets |= set(ids)
         for layer_id in ids:
-            now = get_layer(shown, layer_id) or get_layer(episode["scene"], layer_id)
             before = get_layer(episode["scene"], layer_id)
+            now = get_layer(shown, layer_id) or before or get_layer(expected, layer_id)
+            if now is None:
+                continue
             if ok:
                 if good:
                     _outline(image, get_layer(expected, layer_id) or before, GREEN, f"{op['op']} done")
@@ -61,6 +123,9 @@ def marked_result(episode: dict, scene: dict | None, good: bool) -> tuple:
         for layer in episode["scene"]["layers"]:
             if layer["id"] not in targets and get_layer(scene, layer["id"]) != layer:
                 _outline(image, get_layer(scene, layer["id"]) or layer, ORANGE, "not asked")
+        for layer in scene["layers"]:
+            if layer["id"] not in original and layer["id"] not in targets:
+                _outline(image, layer, ORANGE, "not asked")
     return image, result
 
 
@@ -74,7 +139,9 @@ def _trace(messages: list[dict]) -> list[str]:
             try:
                 parsed = json.loads(args)
                 if call["function"]["name"] == "apply_patches":
-                    args = ", ".join(f"{o.get('op')} {o.get('id')}" for o in parsed.get("ops", []))
+                    args = ", ".join(
+                        f"{o.get('op')} {o.get('id') or o.get('text', '')[:14]}" for o in parsed.get("ops", [])
+                    )
             except (json.JSONDecodeError, AttributeError):
                 args = "unreadable"
             lines.append(f"{call['function']['name']}({args if args != '{}' else ''})")
