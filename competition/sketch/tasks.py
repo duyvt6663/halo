@@ -161,6 +161,10 @@ GENERATORS = {
         "markup_kinds": (20, 16, 12, 6, 6, 4, 6, 12),
     },
 }
+# v5, for v4.1's extra rows: v4's marks with the weights moved to what v4 got wrong most on fresh items (E27: swaps
+# 67%, word edits 61%, a colour name alone 64%, italic notes 82%): swaps 42 of 100 layer edits (v4: 30), and word
+# deletions, insertions, colour and italic up among the markup kinds. The test sets stay on v4.
+GENERATORS[5] = {**GENERATORS[4], "kinds": (24, 22, 12, 42), "markup_kinds": (30, 14, 20, 4, 4, 6, 4, 14)}
 
 
 def _draw(scene: dict, ops: list[dict], rng: Random, version: int = 1):

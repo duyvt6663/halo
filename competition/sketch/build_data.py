@@ -128,7 +128,8 @@ def main() -> None:
     parser.add_argument("--eval-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--version", type=int, default=1, choices=(1, 2, 3, 4), help="generator version of the training rows"
+        "--version", type=int, default=1, choices=(1, 2, 3, 4, 5),
+        help="generator version of the training rows (5: v4 weighted to swaps and word edits, for v4.1)",
     )
     parser.add_argument("--api", type=int, default=None, choices=(1, 2),
                         help="tool API the training rows are played under (default: 2 for generator v4, else 1)")  # fmt: skip
@@ -139,6 +140,7 @@ def main() -> None:
                         help="tool API of the test episodes (default: 2 for generator v4, else 1); "
                              "--eval-version 1 --eval-api 2 writes eval-v1-api2.jsonl, the frozen requests under API 2")  # fmt: skip
     parser.add_argument("--eval-only", action="store_true", help="write the test episodes only")
+    parser.add_argument("--train-only", action="store_true", help="write the training rows only")
     parser.add_argument("--exclude", type=Path, action="append", default=[],
                         help="a test file whose designs to leave out: with a new --seed, fresh test items on designs that "
                              "test never used (competition/sketch/fresh_items.sh)")  # fmt: skip
@@ -147,7 +149,7 @@ def main() -> None:
                         help="with --version 4: write train-v4-mix.jsonl with these general replay rows")  # fmt: skip
     args = parser.parse_args()
     api, eval_api = _api(args.version, args.api), _api(args.eval_version, args.eval_api)
-    if (args.version == 4 and api == 1 and not args.eval_only) or (args.eval_version == 4 and eval_api == 1):
+    if (args.version >= 4 and api == 1 and not args.eval_only) or (args.eval_version == 4 and eval_api == 1):
         parser.error("generator v4 needs tool API 2 (its text, colour and style edits don't exist in API 1)")
     if args.replay and args.version != 4:
         parser.error("--replay builds the v4 mix; use it with --version 4")
@@ -177,6 +179,12 @@ def main() -> None:
             mix_path = args.out / "train-v4-mix.jsonl"
             _publish(mix_path, mix)
             written.append(mix_path)
+    if args.train_only:
+        if api == 2:
+            _merge_caches(cache)
+            written.append(cache)
+        sys.stdout.write(json.dumps({"train_rows": rows, **{p.name: _sha(p) for p in written}}) + "\n")
+        return
     if eval_api == 2:
         from . import markup  # noqa: PLC0415
 

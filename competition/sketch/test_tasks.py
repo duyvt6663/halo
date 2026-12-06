@@ -216,6 +216,21 @@ def test_generator_v4_reference_passes_and_plays_under_api2():
     assert {"color", "add_text", "bold", "case"} <= kinds
 
 
+def test_generator_v5_draws_v4_marks_with_more_swaps_and_its_references_pass(tmp_path, monkeypatch):
+    _word_cache(tmp_path, monkeypatch)
+    swaps = {4: 0, 5: 0}
+    for version in (4, 5):
+        for index in range(200):
+            episode = build_episode(_rich_design(), index, 3, version=version)
+            if episode is None:
+                continue
+            assert episode["api"] == 2
+            if version == 5:
+                assert grade(episode, play(episode, planned_policy(episode))["scene"])["success"], episode["edits"]
+            swaps[version] += sum(op["op"] == "swap" for op in episode["edits"])
+    assert swaps[5] > swaps[4]
+
+
 def _word_cache(tmp_path, monkeypatch):
     """A word cache for the rich fixture's two texts, with OCR switched off, isolated from other tests."""
     import hashlib  # noqa: PLC0415
