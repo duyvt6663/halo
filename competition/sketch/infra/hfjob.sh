@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entry point for Hugging Face Jobs (the shared Halo HF account). Settings come as environment variables, since the
 # hf CLI reads any dash flag after the image as its own option:
-#   STAGE   check | train | eval | fresh | general | svgbuild | svgeval
+#   STAGE   check | train | eval | fresh | general | replay | svgbuild | svgeval
 #   RUN     run name; outputs go to /mnt/halo/runs/$RUN (the private bucket obello-duy/halo-sketch, mounted rw)
 #   RECIPE  (train) Halo SFT config, relative to the checkout; NPROC GPUs (default 1); MAX_STEPS optional override
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN (eval: "base" scores the base
@@ -91,6 +91,19 @@ case "$STAGE" in
         ${GENERAL_BENCH:+--bench $GENERAL_BENCH} \
         --out "$OUT/general-$(basename "$m").jsonl" | tee -a "$OUT/general.log"
     done
+    ;;
+  replay)
+    # General replay rows: the served base model's own correct answers (replay.py). REPLAY_ARGS picks the sources,
+    # e.g. v4.1's: "--sources apigen,scienceqa,aokvqa,chartqa --seed 8 --skip competition/sketch/data/replay.jsonl".
+    python3 -c "import pyarrow" 2> /dev/null || python3 -m pip install -q pyarrow
+    vllm serve meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --max-model-len 8192 \
+      --max-num-seqs 64 --limit-mm-per-prompt '{"image": 1, "video": 0}' \
+      --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --reasoning-parser muse_glimmer \
+      --enable-auto-tool-choice --tool-call-parser muse_glimmer --port 8000 > "$OUT/vllm-replay.log" 2>&1 &
+    for _ in $(seq 1 240); do python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" 2>/dev/null && break; sleep 5; done
+    # shellcheck disable=SC2086 # REPLAY_ARGS is a list of flags
+    python3 -m competition.sketch.replay --base-url http://127.0.0.1:8000/v1 --model meta-models/Muse-Glimmer-30B \
+      ${REPLAY_ARGS:-} --out "$OUT/replay.jsonl" | tee "$OUT/replay.log"
     ;;
   svgbuild)
     python3 -m pip install -q svgelements resvg-py scipy
