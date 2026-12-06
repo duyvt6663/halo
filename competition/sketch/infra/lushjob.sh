@@ -13,18 +13,23 @@ set -euo pipefail
 : "${STAGE:?}" "${RUN:?}"
 export HF_TOKEN="${HF_TOKEN:-${HUGGINGFACE_ACCESS_TOKEN:-${HUGGINGFACE_TOKEN:?add the secret HUGGINGFACE_ACCESS_TOKEN to the run}}}"
 B=hf://buckets/obello-duy/halo-sketch
+# The bucket's copy lives at /mnt/halo, or under $HOME when the image runs without root (the Lush agent images that
+# --out needs run as an unprivileged user); hfjob.sh reads it as BUCKET and unpacks the checkout to WORK.
+M=/mnt/halo
+mkdir -p "$M" 2> /dev/null || M="$HOME/halo"
+export BUCKET="$M" WORK="${WORK:-$( [ "$M" = /mnt/halo ] && echo /work || echo "$HOME/halo-work" )}"
 # Its own venv: upgrading huggingface_hub in the image would move the version Halo's transformers pins.
 [ -x /tmp/hfcli/bin/hf ] || { python3 -m venv /tmp/hfcli && /tmp/hfcli/bin/pip install -q huggingface_hub; }
 HF=/tmp/hfcli/bin/hf
-mkdir -p /mnt/halo/runs/"$RUN"
-$HF buckets cp "$B/${CODE:-code.tar.gz}" /mnt/halo/code.tar.gz
-mkdir -p /mnt/halo/code && tar -xzf /mnt/halo/code.tar.gz -C /mnt/halo/code competition/sketch/infra/hfjob.sh
+mkdir -p "$M/runs/$RUN"
+$HF buckets cp "$B/${CODE:-code.tar.gz}" "$M/code.tar.gz"
+mkdir -p "$M/code" && tar -xzf "$M/code.tar.gz" -C "$M/code" competition/sketch/infra/hfjob.sh
 for path in ${FETCH:-}; do
   start=$(date +%s)
   if [ "${path%/}" != "$path" ]; then
-    $HF buckets sync "$B/${path%/}" "/mnt/halo/${path%/}" > /dev/null
+    $HF buckets sync "$B/${path%/}" "$M/${path%/}" > /dev/null
   else
-    mkdir -p "/mnt/halo/$(dirname "$path")" && $HF buckets cp "$B/$path" "/mnt/halo/$path" > /dev/null
+    mkdir -p "$M/$(dirname "$path")" && $HF buckets cp "$B/$path" "$M/$path" > /dev/null
   fi
   echo "[lushjob] fetched $path in $(( $(date +%s) - start )) s"
 done
@@ -40,7 +45,7 @@ done
 # `crafter lush pull <id>` brings back after the sandbox stops. Each later failure replaces it with the newer snapshot.
 rescue() {
   [ -n "${RESCUE:-}" ] || { echo "[lushjob] no RESCUE folder set: nothing kept outside the bucket"; return 0; }
-  local run="/mnt/halo/runs/$RUN" tmp="$RESCUE/rescue.tmp" newest f
+  local run="$M/runs/$RUN" tmp="$RESCUE/rescue.tmp" newest f
   newest=$(cd "$run" && find . -mindepth 1 -maxdepth 3 -type d -name 'checkpoint-*' \
            | awk -F'checkpoint-' '{print $NF " " $0}' | sort -n | tail -1 | cut -d' ' -f2- | sed 's|^\./||')
   rm -rf "$tmp" && mkdir -p "$tmp"
@@ -61,15 +66,15 @@ touch "$uploaded"
 sync_out() {
   local d keep=""
   while read -r d; do
-    if [ -d "/mnt/halo/runs/$RUN/$d" ]; then keep="$keep$d"$'\n'
+    if [ -d "$M/runs/$RUN/$d" ]; then keep="$keep$d"$'\n'
     else $HF buckets rm -R -y "$B/runs/$RUN/$d" > /dev/null 2>&1 || keep="$keep$d"$'\n'; fi
   done < "$uploaded"
   printf '%s' "$keep" > "$uploaded"
-  $HF buckets sync "/mnt/halo/runs/$RUN" "$B/runs/$RUN" > /tmp/lushjob-sync.log 2>&1 || return 1
-  (cd "/mnt/halo/runs/$RUN" && find . -mindepth 1 -maxdepth 3 -type d -name 'checkpoint-*' | sed 's|^\./||') \
+  $HF buckets sync "$M/runs/$RUN" "$B/runs/$RUN" > /tmp/lushjob-sync.log 2>&1 || return 1
+  (cd "$M/runs/$RUN" && find . -mindepth 1 -maxdepth 3 -type d -name 'checkpoint-*' | sed 's|^\./||') \
     | sort -u - "$uploaded" -o "$uploaded"
 }
-date -u > "/mnt/halo/runs/$RUN/.lushjob-started"
+date -u > "$M/runs/$RUN/.lushjob-started"
 sync_out || { echo "[lushjob] the bucket refused a write before the stage started:"; tail -5 /tmp/lushjob-sync.log; exit 3; }
 ( while sleep 600; do
     sync_out || { echo "[lushjob] UPLOAD FAILED to $B/runs/$RUN; the stage goes on, its newest outputs are only in the sandbox:"
@@ -77,7 +82,7 @@ sync_out || { echo "[lushjob] the bucket refused a write before the stage starte
   done ) &
 syncer=$!
 status=0
-bash /mnt/halo/code/competition/sketch/infra/hfjob.sh || status=$?
+bash "$M/code/competition/sketch/infra/hfjob.sh" || status=$?
 kill "$syncer" 2> /dev/null || true
 tries=$(( ${UPLOAD_GRACE:-40} / 2 + 1 ))
 rescued=""

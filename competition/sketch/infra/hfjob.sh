@@ -11,15 +11,16 @@
 # through the bucket mount, where copying the 3,300-file tree took 11 minutes.
 set -euo pipefail
 : "${STAGE:?}" "${RUN:?}"
-BUCKET=/mnt/halo
+BUCKET="${BUCKET:-/mnt/halo}"  # lushjob.sh moves it under $HOME when the image runs without root
+WORK="${WORK:-/work}"
 OUT="$BUCKET/runs/$RUN"
 mkdir -p "$OUT"
-rm -rf /work && mkdir -p /work
-if [ -f "$BUCKET/code.tar.gz" ]; then tar -xzf "$BUCKET/code.tar.gz" -C /work; else cp -r "$BUCKET/code/." /work; fi
-cd /work
+rm -rf "$WORK" && mkdir -p "$WORK"
+if [ -f "$BUCKET/code.tar.gz" ]; then tar -xzf "$BUCKET/code.tar.gz" -C "$WORK"; else cp -r "$BUCKET/code/." "$WORK"; fi
+cd "$WORK"
 ln -sfn "$BUCKET/data" competition/sketch/data
 ln -sfn "$OUT" outputs
-export PYTHONPATH=/work HF_HOME=/tmp/hf PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_MAX_CONNECTIONS=1
+export PYTHONPATH="$WORK" HF_HOME=/tmp/hf PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_MAX_CONNECTIONS=1
 log() { echo "[hfjob $STAGE $RUN] $*"; }
 
 latest_adapter() {
