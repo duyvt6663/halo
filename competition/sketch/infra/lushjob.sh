@@ -23,7 +23,13 @@ export BUCKET="$M" WORK="${WORK:-$( [ "$M" = /mnt/halo ] && echo /work || echo "
 HF=/tmp/hfcli/bin/hf
 mkdir -p "$M/runs/$RUN"
 $HF buckets cp "$B/${CODE:-code.tar.gz}" "$M/code.tar.gz"
-mkdir -p "$M/code" && tar -xzf "$M/code.tar.gz" -C "$M/code" competition/sketch/infra/hfjob.sh
+mkdir -p "$M/code" && tar -xzf "$M/code.tar.gz" -C "$M/code" competition/sketch/infra/hfjob.sh competition/sketch/infra/hopper-1.3.0.env
+# Lush's agent runner (--out) drops the image's own environment; put the hopper image's back (CUDA, Triton, NCCL).
+if [ -z "${CUDA_HOME:-}" ] && [ -f /usr/local/cuda/include/cuda.h ]; then
+  # shellcheck disable=SC1091
+  . "$M/code/competition/sketch/infra/hopper-1.3.0.env"
+  echo "[lushjob] restored the image's environment (CUDA_HOME=$CUDA_HOME)"
+fi
 for path in ${FETCH:-}; do
   start=$(date +%s)
   if [ "${path%/}" != "$path" ]; then
