@@ -28,12 +28,66 @@ for path in ${FETCH:-}; do
   fi
   echo "[lushjob] fetched $path in $(( $(date +%s) - start )) s"
 done
-# Outputs go back to the bucket every 10 minutes while the stage runs (checkpoints outlive the sandbox) and at the end.
-( while sleep 600; do $HF buckets sync "/mnt/halo/runs/$RUN" "$B/runs/$RUN" > /dev/null 2>&1 || true; done ) &
+# The sandbox's disk goes when it stops, so an output that didn't reach the bucket is lost. On 6 December 2026 v4.1
+# trained all 3,000 steps (lush a5e0430c, $45) while every upload after step 600 failed on the account's 100 GB private
+# storage limit: this loop hid the errors, and the bucket kept every checkpoint ever uploaded. So the bucket now mirrors
+# the sandbox's checkpoints (save_total_limit of them; older ones are removed from the bucket before each upload), the
+# bucket must take a write before the stage starts, every failed upload is printed, and the last upload is retried for
+# UPLOAD_GRACE minutes (default 40) so there is time to free space before the sandbox and its outputs go.
+# Before that, the run degrades instead of losing everything: when an upload fails, rescue() copies the newest
+# checkpoint's adapter and the run's small files (logs, eval outputs) into RESCUE, the run's Research Crafter --out
+# folder (crafter lush run … --out out, RESCUE=$PWD/out; at most 1 GiB comes back, one 767 MB adapter fits), which
+# `crafter lush pull <id>` brings back after the sandbox stops. Each later failure replaces it with the newer snapshot.
+rescue() {
+  [ -n "${RESCUE:-}" ] || { echo "[lushjob] no RESCUE folder set: nothing kept outside the bucket"; return 0; }
+  local run="/mnt/halo/runs/$RUN" tmp="$RESCUE/rescue.tmp" newest f
+  newest=$(cd "$run" && find . -mindepth 1 -maxdepth 3 -type d -name 'checkpoint-*' \
+           | awk -F'checkpoint-' '{print $NF " " $0}' | sort -n | tail -1 | cut -d' ' -f2- | sed 's|^\./||')
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  (cd "$run" && find . -path '*/checkpoint-*' -prune -o -type f -size -50M -print) | while read -r f; do
+    mkdir -p "$tmp/$(dirname "$f")" && cp "$run/$f" "$tmp/$f"
+  done
+  if [ -n "$newest" ]; then
+    mkdir -p "$tmp/$newest"
+    for f in adapter_config.json adapter_model.safetensors trainer_state.json README.md; do
+      if [ -f "$run/$newest/$f" ]; then cp "$run/$newest/$f" "$tmp/$newest/$f"; fi
+    done
+  fi
+  rm -rf "$RESCUE/rescue" && mv "$tmp" "$RESCUE/rescue"
+  echo "[lushjob] rescued ${newest:-the small files} into $RESCUE/rescue ($(du -sh "$RESCUE/rescue" | cut -f1)); crafter lush pull brings it back"
+}
+uploaded=/tmp/lushjob-uploaded
+touch "$uploaded"
+sync_out() {
+  local d keep=""
+  while read -r d; do
+    if [ -d "/mnt/halo/runs/$RUN/$d" ]; then keep="$keep$d"$'\n'
+    else $HF buckets rm -R -y "$B/runs/$RUN/$d" > /dev/null 2>&1 || keep="$keep$d"$'\n'; fi
+  done < "$uploaded"
+  printf '%s' "$keep" > "$uploaded"
+  $HF buckets sync "/mnt/halo/runs/$RUN" "$B/runs/$RUN" > /tmp/lushjob-sync.log 2>&1 || return 1
+  (cd "/mnt/halo/runs/$RUN" && find . -mindepth 1 -maxdepth 3 -type d -name 'checkpoint-*' | sed 's|^\./||') \
+    | sort -u - "$uploaded" -o "$uploaded"
+}
+date -u > "/mnt/halo/runs/$RUN/.lushjob-started"
+sync_out || { echo "[lushjob] the bucket refused a write before the stage started:"; tail -5 /tmp/lushjob-sync.log; exit 3; }
+( while sleep 600; do
+    sync_out || { echo "[lushjob] UPLOAD FAILED to $B/runs/$RUN; the stage goes on, its newest outputs are only in the sandbox:"
+                  tail -5 /tmp/lushjob-sync.log; rescue || true; }
+  done ) &
 syncer=$!
 status=0
 bash /mnt/halo/code/competition/sketch/infra/hfjob.sh || status=$?
 kill "$syncer" 2> /dev/null || true
-$HF buckets sync "/mnt/halo/runs/$RUN" "$B/runs/$RUN" > /dev/null
+tries=$(( ${UPLOAD_GRACE:-40} / 2 + 1 ))
+rescued=""
+until sync_out; do
+  [ -n "$rescued" ] || { rescue || true; rescued=1; }
+  tries=$((tries - 1))
+  echo "[lushjob] UPLOAD FAILED at the end; retrying every 2 minutes ($tries left). Free space in the bucket now:"
+  tail -5 /tmp/lushjob-sync.log
+  if [ "$tries" -le 0 ]; then echo "[lushjob] gave up on the bucket; only the rescue copy (crafter lush pull) is left"; [ "$status" -ne 0 ] || status=4; break; fi
+  sleep 120
+done
 echo "[lushjob] stage $STAGE exited $status; outputs at $B/runs/$RUN"
 exit "$status"
