@@ -7,6 +7,8 @@
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN (eval: "base" scores the base
 #   model); SEED (eval, default 0);
 #   COUNT (eval, default 200 test requests); EPISODES (eval) another test file, e.g. competition/sketch/data/eval-v3.jsonl
+#   ADAPTERS (general) several adapters served at once as "name=dir name=dir …" in place of sketch-adapter=$ADAPTER, and
+#   GENERAL_MODELS the served names to score (default: the base model and sketch-adapter), e.g. for adapter-strength sweeps
 # The checkout is /mnt/halo/code.tar.gz (git archive of halo-private work), unpacked to /work: one file reads fast
 # through the bucket mount, where copying the 3,300-file tree took 11 minutes.
 set -euo pipefail
@@ -85,9 +87,9 @@ case "$STAGE" in
       --max-num-seqs 64 --limit-mm-per-prompt '{"image": 1, "video": 0}' \
       --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja --reasoning-parser muse_glimmer \
       --enable-auto-tool-choice --tool-call-parser muse_glimmer \
-      --enable-lora --max-lora-rank 64 --lora-modules "sketch-adapter=$ADAPTER" --port 8000 > "$OUT/vllm-general.log" 2>&1 &
+      --enable-lora --max-lora-rank 64 --lora-modules ${ADAPTERS:-"sketch-adapter=$ADAPTER"} --port 8000 > "$OUT/vllm-general.log" 2>&1 &
     for _ in $(seq 1 240); do python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')" 2>/dev/null && break; sleep 5; done
-    for m in meta-models/Muse-Glimmer-30B sketch-adapter; do
+    for m in ${GENERAL_MODELS:-meta-models/Muse-Glimmer-30B sketch-adapter}; do
       python3 -m competition.sketch.general --base-url http://127.0.0.1:8000/v1 --model "$m" --ifeval-lib /tmp/ifeval \
         ${GENERAL_BENCH:+--bench $GENERAL_BENCH} \
         --out "$OUT/general-$(basename "$m").jsonl" | tee -a "$OUT/general.log"
