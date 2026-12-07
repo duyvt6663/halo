@@ -11,7 +11,8 @@
 #   ACCOUNT      the project's account share (default 9, Modal); SIZE, IMAGE, DEADLINE (defaults per stage below)
 #   ALLOW        more hosts the sandbox may reach, space-separated (the stage's own are added: see hosts_for)
 #   RESCUE=1     (train) also bring back the newest adapter if the bucket refuses uploads (--out out; lushjob.sh)
-#   WAIT=0       fail at once when the share already runs as many sandboxes as it allows (default: retry every 2 min)
+#   WAIT=0       fail at once when the share is full: it runs as many sandboxes as it allows, or their cost holds
+#                leave no room under its cap for this one (default: retry every 2 min, for at most WAIT_MAX minutes, 90)
 #   DRY=1        print the crafter command and start nothing
 # Run it from the research checkout that holds .crafter.json (the project and your presence label), or set CRAFTER_DIR.
 #
@@ -26,11 +27,11 @@ HALO=$(cd "$HERE/../../.." && pwd)
 BUCKET=hf://buckets/obello-duy/halo-sketch
 HFCLI=${HFCLI:-$(command -v hf || echo 'uvx --from huggingface_hub>=1.3 hf')}
 
-ACCOUNT=9 SIZE="" IMAGE="" DEADLINE="" ALLOW="" PACK="" CODE="" RESCUE="" WAIT=1 DRY="" STAGE=""
+ACCOUNT=9 SIZE="" IMAGE="" DEADLINE="" ALLOW="" PACK="" CODE="" RESCUE="" WAIT=1 WAIT_MAX=90 DRY="" STAGE=""
 stage_env=()
 for arg in "$@"; do
   case "$arg" in
-    ACCOUNT=*|SIZE=*|IMAGE=*|DEADLINE=*|ALLOW=*|PACK=*|RESCUE=*|WAIT=*|DRY=*) declare "$arg" ;;
+    ACCOUNT=*|SIZE=*|IMAGE=*|DEADLINE=*|ALLOW=*|PACK=*|RESCUE=*|WAIT=*|WAIT_MAX=*|DRY=*) declare "$arg" ;;
     CODE=*) declare "$arg" ;;
     [A-Z]*=*) stage_env+=("$arg"); [ "${arg%%=*}" = STAGE ] && STAGE="${arg#*=}" ;;
     *) echo "lush.sh: settings are NAME=value, got '$arg' (see the header of $0)" >&2; exit 2 ;;
@@ -88,6 +89,7 @@ cmd+=(--yes -- bash -c "$inner")
 if [ -n "$DRY" ]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 
 cd "$CRAFTER_DIR"
+waited=0
 while true; do
   status=0
   out=$("${cmd[@]}" 2>&1) || status=$?
@@ -98,9 +100,13 @@ while true; do
   fi
   # The share's cap on sandboxes at once (research-crafter lush/service.py SHARE_BUSY): wait for a slot. It exits 1
   # like any failure, so the sentence is matched; research-crafter#1841 asks for its own exit status and --wait.
-  if grep -q 'as many sandboxes as it allows' <<< "$out" && [ "$WAIT" != 0 ]; then
-    echo "lush.sh: account $ACCOUNT is full; trying again in 2 minutes ($(date +%H:%M))"
+  # The share's cost cap less the holds of the sandboxes running on it (each holds its size's price times its
+  # deadline): room comes back when one ends. On 7 December 2026 three 2 h evals left no room for a fourth.
+  if grep -q -e 'as many sandboxes as it allows' -e 'no room left under its cap' <<< "$out" \
+     && [ "$WAIT" != 0 ] && [ "$waited" -lt "$WAIT_MAX" ]; then
+    echo "lush.sh: account $ACCOUNT is full ($(grep -o -e 'as many sandboxes as it allows' -e 'no room left under its cap' <<< "$out" | head -1)); trying again in 2 minutes ($(date +%H:%M))"
     sleep 120
+    waited=$((waited + 2))
     continue
   fi
   echo "$out" >&2
