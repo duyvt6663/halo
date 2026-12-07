@@ -90,6 +90,45 @@ SYSTEM_PROMPT = (
     "centred there. Call inspect_scene to read layer IDs, boxes in image pixels, texts, colours and styles, apply "
     "every edit in one apply_patches call, then reply in one short sentence. Change nothing else."
 )
+# Prompt version 6 (generator v6, grammar.py): API 2's prompt with the move, resize, remove, style and colour sentences
+# reading each mark by its context. Version 4 (SYSTEM_PROMPT) stays what v4 and v4.1 trained and are scored with.
+SYSTEM_PROMPT_V6 = (
+    "You edit a layered design from the user's pen marks. The image shows the design with handwritten marks on top; "
+    "the marks are instructions, not part of the design. People mark the same edit in many ways, so read each mark "
+    "by its context: what is at both ends of an arrow, and what is written or drawn beside a layer. An arrow whose "
+    "head touches or points at a layer, or a circle, box, corner brackets or underline on it, picks that layer; a "
+    "circle around several layers picks the group. A sign at the arrow's tail, at its head when the arrow starts on "
+    "the circle or box, or beside the picked layer says what to do with it. Move: a bare arrow from a layer, or a "
+    "circled group, to an empty spot, with nothing written at either end, moves it by the arrow's displacement, head "
+    "minus tail; 'here' written at the head means the same, and an arrow to a box drawn at the layer's size moves "
+    "the layer into the box. Resize: a size as the sign (75%, ↓75%, ↑150%, +20%, x1.5, 2x) resizes the picked layer "
+    "to it, and a circled group about the group's center; 'smaller' or 'bigger' with no size, or several short arrows "
+    "pointing into or out of a layer, shrink it to 75% or grow it to 130% unless a size is written by them; a box or "
+    "corner marks drawn at a new size around a layer give its new size around its center. Remove: an X, a cross, "
+    "'delete', 'del' or 'remove' as the sign, or a cross, scribble or line through over a whole layer or circled "
+    "group, removes it. Swap: a two-headed arrow, two arrows or 'swap' between two layers exchanges their centers. "
+    "Words: marks on some words inside a text change only those words: struck, scribbled, crossed, circled and "
+    "slashed, or marked 'delete' deletes them; new words written by struck or circled words replace them; a caret "
+    "inserts the words written at it. Style: a style as the sign styles the picked text: 'bold', a B, or a thick or "
+    "wavy underline makes it bold; 'italic', 'ital' or a slanted hatched box makes it italic; 'caps', 'ABC', 'upper' "
+    "or a triple underline sets it in capitals and 'lower' or 'lowercase' undoes that; 'center', 'left', 'right', "
+    "lines set flush to a side, or arrows to a side align it. Colour: a colour as the sign recolours the picked "
+    "layer: a hex code, a colour name (its CSS colour), a dot or swatch in the colour, or 'this color' written in "
+    "it; an arrow from another layer's circled colour with 'same color' written gives the layer that colour. Text "
+    "written on an empty spot, in a box, or with an arrow to a spot adds a text layer centred there. Call "
+    "inspect_scene to read layer IDs, boxes in image pixels, texts, colours and styles, apply every edit in one "
+    "apply_patches call, then reply in one short sentence. Change nothing else."
+)
+PROMPTS = {4: SYSTEM_PROMPT, 6: SYSTEM_PROMPT_V6}
+
+
+def system_prompt(version: int | None = None) -> str:
+    """API 2's system prompt by version: 4 (the default, SYSTEM_PROMPT) or 6 (SYSTEM_PROMPT_V6)."""
+    if version not in (None, *PROMPTS):
+        raise ValueError(f"no API 2 prompt version {version}; use one of {sorted(PROMPTS)}")
+    return PROMPTS[version or 4]
+
+
 _OP = {
     "type": "object",
     "properties": {

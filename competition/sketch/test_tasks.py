@@ -493,6 +493,7 @@ def test_v6_arrow_ends_touch_the_layer_and_the_sign():
             at_layer = step["head"] if link == "to" else step["tail"]
             sign_center = ((spot[0] + spot[2]) / 2, (spot[1] + spot[3]) / 2)
             assert math.dist(at_sign, sign_center) < math.dist(at_layer, sign_center)
+            assert math.dist(step["tail"], step["head"]) >= 0.04 * 768  # grammar.MIN_ARROW of the long side
             x0, y0, x1, y1 = step["referent"]["bbox"]
             assert (
                 x0 - 12 <= at_layer[0] <= x1 + 12 and y0 - 12 <= at_layer[1] <= y1 + 12
@@ -525,6 +526,7 @@ def test_v6_short_arrows_shrink_inward_and_grow_outward():
                 assert len(step["rays"]) >= 3
                 cx, cy = 180, 400  # L4's center
                 for tail, head in step["rays"]:
+                    assert math.dist(tail, head) >= 0.03 * 768  # grammar.MIN_RAY
                     inward = math.dist(head, (cx, cy)) < math.dist(tail, (cx, cy))
                     assert inward == (way == "shrink")
                 if noted:
@@ -653,3 +655,51 @@ def test_build_data_mix_weights():
     for bad in ("4=1", "6=0.5,2=0.5", "6=0"):
         with pytest.raises(ValueError):
             build_data._weights(bad)
+
+
+def test_prompt_6_changes_only_the_system_message(tmp_path, monkeypatch):
+    import pytest  # noqa: PLC0415
+
+    from . import build_data, markup  # noqa: PLC0415
+    from .tasks import eval_record, training_row  # noqa: PLC0415
+
+    _word_cache(tmp_path, monkeypatch)
+    checked = 0
+    for version in (4, 5, 6):
+        for index in range(6):
+            episode = build_episode(_rich_design(), index, 3, version=version)
+            if episode is None:
+                continue
+            old, new = training_row(episode), training_row({**episode, "prompt": 6})
+            before, after = json.loads(old["messages"]), json.loads(new["messages"])
+            assert before[0]["content"] == markup.SYSTEM_PROMPT and after[0]["content"] == markup.SYSTEM_PROMPT_V6
+            assert before[1:] == after[1:] and old["tools"] == new["tools"] and old["id"] == new["id"]
+            assert "prompt" not in eval_record(episode) and eval_record({**episode, "prompt": 6})["prompt"] == 6
+            checked += 1
+    assert checked >= 10
+    with pytest.raises(ValueError, match="API 2 prompt"):
+        play({**build_episode(_design(), 0, 42), "prompt": 6}, lambda *_: {"role": "assistant", "content": "x"})
+    sketch = json.dumps({"id": "s", "messages": json.dumps([{"role": "system", "content": markup.SYSTEM_PROMPT}])})
+    chat = json.dumps({"id": "c", "messages": json.dumps([{"role": "user", "content": "hi"}])})
+    assert (
+        json.loads(json.loads(build_data._replay_prompt(sketch, 6))["messages"])[0]["content"]
+        == markup.SYSTEM_PROMPT_V6
+    )
+    assert build_data._replay_prompt(chat, 6) == chat and build_data._replay_prompt(sketch, None) == sketch
+
+
+def test_v6_pen_stands_out_from_what_lies_under_the_mark():
+    from random import Random  # noqa: PLC0415
+
+    from PIL import Image  # noqa: PLC0415
+
+    from . import grammar, markup, strokes  # noqa: PLC0415
+
+    for under in ("#101010", "#e0262f", "#1d5bd8", "#f4f4f4"):
+        backdrop = Image.new("RGB", (200, 200), under)
+        for pen in strokes.PENS:
+            for seed in range(5):
+                chosen = grammar.contrast_pen(backdrop, (20, 20, 120, 120), pen, Random(seed))
+                assert markup.color_distance(chosen, under) >= grammar.PEN_CONTRAST
+                if markup.color_distance(pen, under) >= grammar.PEN_CONTRAST:
+                    assert chosen == pen  # a pen that already stands out is kept

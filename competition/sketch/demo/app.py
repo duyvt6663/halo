@@ -38,6 +38,7 @@ DESIGNS = Path(os.environ.get("DEMO_DESIGNS", SKETCH / "data" / "demo" / "design
 SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}  # eval.sh's
 EDITS_PER_HOUR = 30  # per visitor address, so one visitor cannot keep the GPU busy
 SAMPLES = 4  # answers sampled per request at once (the owner's ask): a drawing that reads two ways shows both
+PROMPT = None  # API 2 system prompt version (markup.PROMPTS): None plays the entry's (4); a v4.2 adapter wants 6
 
 app = modal.App("halo-sketch-demo")
 cache = modal.Volume.from_name("halo-sketch-demo-cache", create_if_missing=True)
@@ -261,7 +262,7 @@ def web():
         usage = {"completion_tokens": 0, "reasoning": []}
         started = time.time()
         try:
-            result = play(episode, _policy(usage))
+            result = play(episode, _policy(usage), prompt=PROMPT)
         except Exception as exc:  # noqa: BLE001 # one failed sample leaves the others
             return {"failed": repr(exc), "seconds": round(time.time() - started, 1)}
         ops, reply = [], ""

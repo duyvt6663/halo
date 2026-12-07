@@ -409,6 +409,7 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
     feet = [_footprint(scene, op) for op in ops]
     notes, marks = [], []
     inked = 0
+    backdrop = None
     for number, op in enumerate(ops):
         if check_ink and number:
             inked = _inked(layer_img, inked)  # the previous gesture's ink
@@ -423,7 +424,9 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
             continue
         if op["op"] == "mark":  # v6: a referent and an action (grammar.py)
             notes.append(f"{op['action']} mark on {op['id']}")
-            marks.append(grammar.draw(pen, scene, op, (text_height, font, color, width), rng))
+            if backdrop is None:
+                backdrop = compose(scene)  # v6 picks a pen that stands out from what lies under each mark
+            marks.append(grammar.draw(pen, scene, op, (text_height, font, color, width), rng, backdrop))
             continue
         if op["op"] == "group":
             notes.append(f"circle around {len(op['ids'])} layers ({', '.join(op['ids'])}): {op['kind']} them")
@@ -525,7 +528,7 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
             notes.append(f"{shape} between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
     if check_ink and ops:
         _inked(layer_img, inked)
-    image = compose(scene).convert("RGBA")
+    image = (backdrop if backdrop is not None else compose(scene)).convert("RGBA")
     image.alpha_composite(layer_img)
     return image.convert("RGB"), notes, marks
 
@@ -761,16 +764,22 @@ def user_message(episode: dict) -> dict:
     }
 
 
-def _api(episode: dict) -> tuple:
-    """The system prompt, tools, inspect_scene and apply_ops an episode is played with: API 1, or markup's API 2."""
+def _api(episode: dict, prompt: int | None = None) -> tuple:
+    """The system prompt, tools, inspect_scene and apply_ops an episode is played with: API 1, or markup's API 2. The
+    prompt version (markup.PROMPTS: 4, API 2's first, or 6, which reads each mark by its context) is prompt, else the
+    episode's own "prompt", else API 2's first."""
+    version = prompt or episode.get("prompt")
     if episode.get("api", 1) == 2:
-        return markup.SYSTEM_PROMPT, markup.TOOLS, markup.inspect_scene, markup.apply_ops
+        return markup.system_prompt(version), markup.TOOLS, markup.inspect_scene, markup.apply_ops
+    if version is not None:
+        raise ValueError(f"prompt {version} is an API 2 prompt; this episode is under API 1")
     return SYSTEM_PROMPT, TOOLS, inspect_scene, apply_ops
 
 
-def play(episode: dict, policy, max_calls: int = 6) -> dict:
-    """Run a policy: inspect_scene and apply_patches act on a draft; a reply ends the request and keeps it."""
-    prompt, tools, inspect, apply = _api(episode)
+def play(episode: dict, policy, max_calls: int = 6, prompt: int | None = None) -> dict:
+    """Run a policy: inspect_scene and apply_patches act on a draft; a reply ends the request and keeps it. prompt
+    picks API 2's system prompt version (default: the episode's own, else API 2's first)."""
+    prompt, tools, inspect, apply = _api(episode, prompt)
     messages = [{"role": "system", "content": prompt}, user_message(episode)]
     draft, calls, errors = episode["scene"], 0, 0
     final = None
@@ -924,6 +933,7 @@ def eval_record(episode: dict) -> dict:
         "scene": _without_pixels(episode["scene"]),
         "edits": episode["edits"],
         **({"api": 2} if episode.get("api", 1) == 2 else {}),
+        **({"prompt": episode["prompt"]} if episode.get("prompt") else {}),
     }
 
 

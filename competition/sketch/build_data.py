@@ -24,12 +24,13 @@ Generator v6 (grammar.py: a referent such as an arrow pointing at a layer, plus 
 end or beside it) builds the same way:
 
     python -m competition.sketch.build_data --out competition/sketch/data/v42 --version 6 --eval-version 6 \
-        --mix 6=0.6,4=0.4 [--replay replay.jsonl]
+        --mix 6=0.6,4=0.4 --prompt 6 [--replay replay.jsonl]
 
 writes train-v6.jsonl and train-muse-v6.jsonl, eval-v6.jsonl (the frozen test designs with v6 marks, no noteless
 resizes), and train-v6-mix.jsonl: the sketch rows in the --mix shares (v6's rows and, for each other generator named,
 rows of that generator on the same training designs, sampled to its share), as Muse rows, plus any replay rows, shuffled
-with the seed.
+with the seed. --prompt 6 plays every row (and the replay rows that carry the sketch prompt) under
+markup.SYSTEM_PROMPT_V6, and writes "prompt": 6 into each test episode, so score-endpoint and eval.sh play it so.
 """
 
 import argparse
@@ -61,7 +62,13 @@ def _api(version: int, api: int | None) -> int:
 
 
 def _shard(
-    shard: int, per_design: int, seed: int, version: int = 1, api: int = 1, cache: str | None = None
+    shard: int,
+    per_design: int,
+    seed: int,
+    version: int = 1,
+    api: int = 1,
+    cache: str | None = None,
+    prompt: int | None = None,
 ) -> list[str]:
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
@@ -79,17 +86,26 @@ def _shard(
             episode = build_episode(design, index, seed, version=version)
             if episode is not None:
                 episode["api"] = api
+                if prompt:
+                    episode["prompt"] = prompt
                 lines.append(json.dumps(training_row(episode)) + "\n")
     if api == 2:
         markup.save_word_cache()
     return lines
 
 
-def _build(per_design: int, seed: int, version: int, api: int, cache: Path) -> list[str]:
+def _build(per_design: int, seed: int, version: int, api: int, cache: Path, prompt: int | None = None) -> list[str]:
     with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
         n = len(TRAIN_SHARDS)
         parts = pool.map(
-            _shard, TRAIN_SHARDS, [per_design] * n, [seed] * n, [version] * n, [api] * n, [str(cache)] * n
+            _shard,
+            TRAIN_SHARDS,
+            [per_design] * n,
+            [seed] * n,
+            [version] * n,
+            [api] * n,
+            [str(cache)] * n,
+            [prompt] * n,
         )
         return [line for lines in parts for line in lines]
 
@@ -116,11 +132,26 @@ def _publish(path: Path, lines) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _mix(rows: list[str], replay: str, seed: int) -> list[str]:
+def _replay_prompt(line: str, prompt: int | None) -> str:
+    """A replay row under prompt version prompt: one whose system message is API 2's first sketch prompt gets the
+    other version's; every other row (general chat, its own system message or none) is kept byte for byte."""
+    if not prompt or prompt == 4:
+        return line
+    from . import markup  # noqa: PLC0415
+
+    row = json.loads(line)
+    messages = json.loads(row["messages"])
+    if not messages or messages[0].get("role") != "system" or messages[0].get("content") != markup.SYSTEM_PROMPT:
+        return line
+    messages[0] = {**messages[0], "content": markup.system_prompt(prompt)}
+    return json.dumps({**row, "messages": json.dumps(messages)})
+
+
+def _mix(rows: list[str], replay: str, seed: int, prompt: int | None = None) -> list[str]:
     """The v4 mix: the generic rows as Muse rows, and every nonempty replay row (one per line, the last one too),
-    shuffled with the seed."""
+    shuffled with the seed. Replay rows that carry the sketch prompt take prompt version prompt."""
     mix = [json.dumps(to_muse(json.loads(line))) + "\n" for line in rows]
-    mix += [line.strip() + "\n" for line in replay.splitlines() if line.strip()]
+    mix += [_replay_prompt(line.strip(), prompt) + "\n" for line in replay.splitlines() if line.strip()]
     Random(seed).shuffle(mix)
     return mix
 
@@ -136,7 +167,9 @@ def _weights(text: str) -> dict[int, float]:
     return weights
 
 
-def _mix_v6(lines: list[str], weights: dict[int, float], per_design: int, seed: int, cache: Path) -> tuple[list, dict]:
+def _mix_v6(
+    lines: list[str], weights: dict[int, float], per_design: int, seed: int, cache: Path, prompt: int | None = None
+) -> tuple[list, dict]:
     """The v6 mix's sketch rows: v6's, then for each other generator its rows on the same designs, built at enough
     requests per design and sampled down to its share."""
     rows, counts = list(lines), {6: len(lines)}
@@ -144,7 +177,7 @@ def _mix_v6(lines: list[str], weights: dict[int, float], per_design: int, seed: 
         if version == 6:
             continue
         want = round(len(lines) * share / weights[6])
-        other = _build(max(1, math.ceil(per_design * share / weights[6])), seed, version, 2, cache)
+        other = _build(max(1, math.ceil(per_design * share / weights[6])), seed, version, 2, cache, prompt)
         Random(f"{seed}/mix/{version}").shuffle(other)
         rows += other[:want]
         counts[version] = min(want, len(other))
@@ -191,6 +224,10 @@ def main() -> None:
     parser.add_argument("--replay", type=Path, default=None,
                         help="with --version 4: write train-v4-mix.jsonl with these general replay rows; with --version "
                              "6: add them to train-v6-mix.jsonl")  # fmt: skip
+    parser.add_argument("--prompt", type=int, default=None, choices=(4, 6),
+                        help="API 2 system prompt version of every row built (the replay rows only if they carry the "
+                             "sketch prompt) and of the test episodes: 4 (the default, markup.SYSTEM_PROMPT) or 6 "
+                             "(markup.SYSTEM_PROMPT_V6, which reads each mark by its context)")  # fmt: skip
     parser.add_argument("--mix", default="6=0.6,4=0.4",
                         help="with --version 6: each generator's share of train-v6-mix.jsonl's sketch rows, e.g. "
                              "6=0.6,4=0.4 (the default) or 6=0.6,4=0.25,5=0.15")  # fmt: skip
@@ -200,6 +237,9 @@ def main() -> None:
         parser.error("generator v4 needs tool API 2 (its text, colour and style edits don't exist in API 1)")
     if args.replay and args.version not in (4, 6):
         parser.error("--replay builds the v4 or v6 mix; use it with --version 4 or 6")
+    prompt = None if args.prompt == 4 else args.prompt  # 4 is API 2's own prompt: rows and files as without --prompt
+    if prompt and ((api == 1 and not args.eval_only) or (eval_api == 1 and not args.train_only)):
+        parser.error("--prompt picks an API 2 prompt; the rows or test episodes asked for are under API 1")
     try:
         weights = _weights(args.mix) if args.version == 6 else None
     except ValueError as error:
@@ -219,20 +259,20 @@ def main() -> None:
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
     written = []
     if not args.eval_only:
-        lines = _build(args.per_design, args.seed, args.version, api, cache)
+        lines = _build(args.per_design, args.seed, args.version, api, cache, prompt)
         _publish(plain_path, lines)
         _publish(muse_path, (json.dumps(to_muse(json.loads(line))) + "\n" for line in lines))
         rows = len(lines)
         written += [plain_path, muse_path]
         if args.version == 4 and args.replay:
-            old = _build(1, args.seed, 2, 2, cache)  # generator v2's requests, played under API 2
-            mix = _mix(lines + old, args.replay.read_text(encoding="utf-8"), args.seed)
+            old = _build(1, args.seed, 2, 2, cache, prompt)  # generator v2's requests, played under API 2
+            mix = _mix(lines + old, args.replay.read_text(encoding="utf-8"), args.seed, prompt)
             mix_path = args.out / "train-v4-mix.jsonl"
             _publish(mix_path, mix)
             written.append(mix_path)
         if args.version == 6:
-            sketch, mixed = _mix_v6(lines, weights, args.per_design, args.seed, cache)
-            mix = _mix(sketch, args.replay.read_text(encoding="utf-8") if args.replay else "", args.seed)
+            sketch, mixed = _mix_v6(lines, weights, args.per_design, args.seed, cache, prompt)
+            mix = _mix(sketch, args.replay.read_text(encoding="utf-8") if args.replay else "", args.seed, prompt)
             mix_path = args.out / "train-v6-mix.jsonl"
             _publish(mix_path, mix)
             written.append(mix_path)
@@ -264,6 +304,8 @@ def main() -> None:
             if episode is None:
                 continue
             episode["api"] = eval_api
+            if prompt:
+                episode["prompt"] = prompt  # the record carries it, so score-endpoint plays it with that prompt
             records.append(json.dumps(eval_record(episode)) + "\n")
             if len(records) >= args.eval_count:
                 break

@@ -153,7 +153,7 @@ def score_endpoint(args: argparse.Namespace) -> None:
         )
         started = time.monotonic()
         try:
-            played = play(episode, policy)
+            played = play(episode, policy, prompt=args.prompt)
             outcome, error = grade(episode, played["scene"]), None
         except Exception as exc:  # noqa: BLE001 - a failed request scores as a failed episode
             played = {"calls": 0, "errors": 1, "messages": []}
@@ -249,6 +249,13 @@ def main() -> None:
     command.add_argument("--concurrency", type=int, default=6)
     command.add_argument(
         "--seed-field", default="seed", help="the request field for the seed; Mistral uses random_seed"
+    )
+    command.add_argument(
+        "--prompt",
+        type=int,
+        choices=(4, 6),
+        default=None,
+        help="API 2 system prompt version (markup.PROMPTS); default: the episode's own, else 4",
     )
     command.add_argument("--out", type=Path, required=True)
     command.set_defaults(action=score_endpoint)

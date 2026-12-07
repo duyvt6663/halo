@@ -40,6 +40,8 @@ Not built: an arrow meant as content ("draw this arrow"). API 2 has no edit that
 import math
 from random import Random
 
+from PIL import ImageStat
+
 from . import markup, strokes
 from .scene import _box, _center, _crosses, _on_canvas, _xy, apply_ops, get_layer
 
@@ -52,6 +54,9 @@ REMOVE_SIGNS = (("X", 4), ("delete", 2), ("del", 2), ("remove", 1), ("delete!", 
 PERCENTS = (50, 60, 70, 75, 80, 125, 130, 150, 175, 200)
 FACTORS = {50: ("x0.5", "0.5x"), 75: ("x0.75",), 150: ("x1.5", "1.5x"), 200: ("2x", "x2")}
 NOTELESS = {"shrink": 75, "grow": 130}
+MIN_ARROW = 0.04  # of the long side: an arrow between a sign and its layer at least this long reads as an arrow
+MIN_RAY = 0.03  # the short arrows around a layer that resize it
+PEN_CONTRAST = 40.0  # CIE76: a v6 mark's pen is at least this far from the mean colour under it, when a pen is
 SIZE_WORDS = {"shrink": ("smaller", "shrink", "smaller!"), "grow": ("bigger", "larger", "enlarge")}
 COLORS = ("#e53935", "#1e88e5", "#43a047", "#fdd835", "#8e24aa", "#fb8c00", "#ec407a", "#00897b", "#3949ab",
           "#f4511e", "#6d4c41", "#111111")  # fmt: skip
@@ -329,15 +334,18 @@ def _linked(scene: dict, layer: dict, action: str, rng: Random, avoid: list, exa
         refs = [r for r in REFS[link] if r[0] != "underline" or room]  # an underline only under a text with room
         ref = force.get("ref") or _pick(rng, refs)
         referent = _referent(scene, layer, ref, rng)
-        near = (0.06, 0.16) if link else (0.006, 0.02)
-        placed = _place(scene, referent, size, rng, avoid, near, line=bool(link))
-        if placed is None:
-            continue
-        spot, p, u = placed
-        step.update(link=link, referent=referent, spot=spot, bend=rng.uniform(-0.15, 0.15))
-        if link:
+        near = (0.07, 0.16) if link else (0.006, 0.02)
+        for _ in range(3 if link else 1):
+            placed = _place(scene, referent, size, rng, avoid, near, line=bool(link))
+            if placed is None:
+                break
+            spot, p, u = placed
+            step.update(link=link, referent=referent, spot=spot, bend=rng.uniform(-0.15, 0.15))
+            if not link:
+                return step
             step["tail"], step["head"] = _arrow_ends(referent, spot, p, u, link, scene, rng)
-        return step
+            if math.dist(step["tail"], step["head"]) >= MIN_ARROW * _long(scene):
+                return step  # long enough to read as an arrow, not a squiggle
     return None
 
 
@@ -379,7 +387,7 @@ def _rays(scene: dict, layer: dict, rng: Random, avoid: list, exact: bool, force
         return None
     box = _box(layer)
     w, h = box[2] - box[0], box[3] - box[1]
-    length = min(max(0.3 * min(w, h), 0.065 * long_side), 0.09 * long_side)
+    length = min(max(0.3 * min(w, h), 0.065 * long_side), 0.09 * long_side)  # at least MIN_RAY, with room to spare
     others = [b for b in _blocked(scene) if b != box]
     gap = 0.008 * long_side
     count = force.get("count") or rng.choice((3, 4, 5, 5, 6, 6, 7, 8))  # "many short arrows": 3 only now and then
@@ -636,9 +644,28 @@ def _draw_sign(pen, step: dict, color, width, rng: Random) -> None:
         strokes.align_icon(pen, spot, sign["align"], color, width, rng)
 
 
-def draw(pen, scene: dict, step: dict, style: tuple, rng: Random) -> dict:
-    """Draw one v6 gesture from its layout; return its mark (shape) for the plan."""
+def contrast_pen(backdrop, box, color: str, rng: Random) -> str:
+    """A pen that stands out from what lies under box in backdrop (the composed design): color itself when its CIE76
+    distance from the mean colour there is at least PEN_CONTRAST, else one of the pens that is, else the farthest."""
+    x0, y0, x1, y1 = (round(v) for v in box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(backdrop.width, max(x0 + 1, x1)), min(backdrop.height, max(y0 + 1, y1))
+    mean = ImageStat.Stat(backdrop.convert("RGB").crop((x0, y0, x1, y1))).mean
+    under = "#{:02x}{:02x}{:02x}".format(*(round(v) for v in mean[:3]))
+    if markup.color_distance(color, under) >= PEN_CONTRAST:
+        return color
+    clear = [p for p in strokes.PENS if markup.color_distance(p, under) >= PEN_CONTRAST]
+    if clear:
+        return rng.choice(clear)
+    return max(strokes.PENS, key=lambda p: markup.color_distance(p, under))
+
+
+def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, backdrop=None) -> dict:
+    """Draw one v6 gesture from its layout; return its mark (shape) for the plan. With backdrop (the composed design)
+    the pen is one that stands out from what lies under the gesture."""
     _, _, color, width = style
+    if backdrop is not None:
+        color = contrast_pen(backdrop, footprint(scene, step), color, rng)
     layer = get_layer(scene, step["id"])
     action = step["action"]
     if action == "swap":
