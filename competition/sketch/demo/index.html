@@ -44,6 +44,15 @@
   .empty { color: var(--muted); padding: 60px 10px; text-align: center; border: 1px dashed var(--line); border-radius: 6px; }
   footer { max-width: 1280px; margin: 0 auto; padding: 0 32px 40px; color: var(--muted); font-size: 13px; }
   a { color: inherit; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .ask { margin-top: 12px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .ask textarea { width: 100%; font: inherit; padding: 6px; border: 1px solid var(--line); border-radius: 6px; margin: 4px 0; }
+  .ask .thanks { color: var(--muted); }
+  #meantbox { width: 100%; }
+  #picks { display: inline-flex; gap: 6px; }
+  [hidden] { display: none !important; }
+  .readings { margin-bottom: 6px; flex-wrap: wrap; }
+  .readings button { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -67,8 +76,9 @@
         <button class="primary" id="go">Apply my marks</button>
       </div>
       <div class="status" id="status"></div>
+      <div class="note">We keep each request (your marks, the poster and the model's answer, no address) to improve the model.</div>
       <div class="legend">
-        <div><b>Move</b>: an arrow from the thing to where it goes</div>
+        <div><b>Move</b>: an arrow that starts on the thing; it moves by the arrow, start to tip</div>
         <div><b>Remove</b>: a cross, a scribble or "delete"</div>
         <div><b>Resize</b>: a box or corner marks, or "150%" by a circle</div>
         <div><b>Swap</b>: a two-headed arrow, or "swap"</div>
@@ -80,12 +90,20 @@
     </section>
     <section class="panel result">
       <h2>The model's edit</h2>
+      <div class="tabs readings" id="readings" hidden></div>
       <div class="tabs" id="tabs" hidden>
         <button data-v="after" class="on">After</button><button data-v="marked">What the model saw</button><button data-v="before">Before</button>
       </div>
       <div id="out"><div class="empty">Pick a poster, draw some marks, then press <b>Apply my marks</b>.</div></div>
       <ol class="edits" id="edits"></ol>
       <div class="meta" id="meta"></div>
+      <div class="ask" id="ask" hidden>
+        <span id="askq">Did it do what you meant?</span>
+        <span id="picks"></span><button id="no">No</button>
+        <div id="meantbox" hidden><textarea id="meant" maxlength="1000" rows="2" placeholder="What did you mean? e.g. move the heading to the arrow's tip, and make the circled shape orange"></textarea>
+        <button id="send">Send</button></div>
+        <span class="thanks" id="thanks" hidden>Thanks, noted.</span>
+      </div>
       <details id="raw" hidden><summary>Tool calls and reasoning</summary><pre id="rawtext"></pre></details>
     </section>
   </div>
@@ -192,19 +210,61 @@ $("go").onclick = async () => {
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || r.statusText);
     last = { ...data, design: current.id };
-    $("tabs").hidden = false; show("after");
-    const L = (id) => (data.labels[id] || id);
-    $("edits").innerHTML = "";
-    for (const o of data.ops) { const li = document.createElement("li"); li.textContent = (WORDS[o.op] || ((x) => JSON.stringify(x)))(o, L); $("edits").appendChild(li); }
-    if (!data.ops.length) $("edits").innerHTML = "<li>No edit applied" + (data.reply ? ": " + data.reply.replace(/</g, "&lt;") : "") + "</li>";
-    $("meta").textContent = `${data.seconds} s · ${data.calls} tool calls · ${data.completion_tokens} generated tokens` + (data.errors ? ` · ${data.errors} refused call(s)` : "");
-    $("raw").hidden = false;
-    $("rawtext").textContent = JSON.stringify({ ops: data.ops, reply: data.reply, reasoning: data.reasoning }, null, 2);
+    $("tabs").hidden = false;
+    renderReadings(); pickReading(0); askWhich();
     setStatus("");
   } catch (err) {
     setStatus("Something went wrong: " + err.message);
   } finally { clearInterval(tick); $("go").disabled = false; }
 };
+
+// The model answers each request k times at once; distinct answers are "readings", most frequent first.
+function renderReadings() {
+  const box = $("readings"); box.innerHTML = "";
+  box.hidden = last.answers.length < 2;
+  last.answers.forEach((a, i) => {
+    const b = document.createElement("button");
+    b.textContent = `Reading ${i + 1} · ${a.samples}/${last.k}`; b.title = `${a.samples} of the ${last.k} answers read it this way`; b.dataset.i = i;
+    b.onclick = () => pickReading(i); box.appendChild(b);
+  });
+}
+function pickReading(i) {
+  const a = last.answers[i];
+  last.after = a.after; last.shown = i;
+  document.querySelectorAll("#readings button").forEach(b => b.classList.toggle("on", Number(b.dataset.i) === i));
+  show("after");
+  const L = (id) => (last.labels[id] || id);
+  $("edits").innerHTML = "";
+  for (const o of a.ops) { const li = document.createElement("li"); li.textContent = (WORDS[o.op] || ((x) => JSON.stringify(x)))(o, L); $("edits").appendChild(li); }
+  if (!a.ops.length) { const li = document.createElement("li"); li.textContent = "No edit applied" + (a.reply ? ": " + a.reply : ""); $("edits").appendChild(li); }
+  $("meta").textContent = `${last.seconds} s for ${last.k} answers · this one: ${a.calls} tool calls, ${a.completion_tokens} generated tokens` + (a.errors ? ` · ${a.errors} refused call(s)` : "");
+  $("raw").hidden = false;
+  $("rawtext").textContent = JSON.stringify({ ops: a.ops, reply: a.reply, reasoning: a.reasoning }, null, 2);
+}
+function askWhich() {
+  const many = last.answers.length > 1;
+  $("askq").textContent = many ? "Which one did you mean?" : "Did it do what you meant?";
+  const picks = $("picks"); picks.innerHTML = "";
+  last.answers.forEach((a, i) => {
+    const b = document.createElement("button");
+    b.textContent = many ? `Reading ${i + 1}` : "Yes"; b.onclick = () => sendFeedback(i); picks.appendChild(b);
+  });
+  $("no").textContent = many ? "None of these" : "No";
+  $("ask").hidden = false; $("meantbox").hidden = true; $("thanks").hidden = true; $("meant").value = "";
+  document.querySelectorAll("#ask button").forEach(b => b.disabled = false);
+}
+
+async function sendFeedback(pick) {
+  if (!last || !last.request_id) return;
+  document.querySelectorAll("#ask button").forEach(b => b.disabled = true);
+  try {
+    await fetch("api/feedback", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: last.request_id, pick, meant: $("meant").value }) });
+    $("meantbox").hidden = true; $("thanks").hidden = false;
+  } catch (err) { setStatus("Could not send that: " + err.message); }
+}
+$("no").onclick = () => { $("meantbox").hidden = false; $("meant").focus(); };
+$("send").onclick = () => sendFeedback(null);
 load();
 </script>
 </body>
