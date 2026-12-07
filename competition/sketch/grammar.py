@@ -54,7 +54,7 @@ REMOVE_SIGNS = (("X", 4), ("delete", 2), ("del", 2), ("remove", 1), ("delete!", 
 PERCENTS = (50, 60, 70, 75, 80, 125, 130, 150, 175, 200)
 FACTORS = {50: ("x0.5", "0.5x"), 75: ("x0.75",), 150: ("x1.5", "1.5x"), 200: ("2x", "x2")}
 NOTELESS = {"shrink": 75, "grow": 130}
-MIN_ARROW = 0.04  # of the long side: an arrow between a sign and its layer at least this long reads as an arrow
+MIN_ARROW = 0.06  # of the long side: an arrow between a sign and its layer at least this long reads as an arrow
 MIN_RAY = 0.03  # the short arrows around a layer that resize it
 PEN_CONTRAST = 40.0  # CIE76: a v6 mark's pen is at least this far from the mean colour under it, when a pen is
 SIZE_WORDS = {"shrink": ("smaller", "shrink", "smaller!"), "grow": ("bigger", "larger", "enlarge")}
@@ -334,13 +334,13 @@ def _linked(scene: dict, layer: dict, action: str, rng: Random, avoid: list, exa
         refs = [r for r in REFS[link] if r[0] != "underline" or room]  # an underline only under a text with room
         ref = force.get("ref") or _pick(rng, refs)
         referent = _referent(scene, layer, ref, rng)
-        near = (0.07, 0.16) if link else (0.006, 0.02)
+        near = (0.09, 0.17) if link else (0.006, 0.02)
         for _ in range(3 if link else 1):
             placed = _place(scene, referent, size, rng, avoid, near, line=bool(link))
             if placed is None:
                 break
             spot, p, u = placed
-            step.update(link=link, referent=referent, spot=spot, bend=rng.uniform(-0.15, 0.15))
+            step.update(link=link, referent=referent, spot=spot, bend=rng.uniform(-0.1, 0.1))
             if not link:
                 return step
             step["tail"], step["head"] = _arrow_ends(referent, spot, p, u, link, scene, rng)
@@ -446,7 +446,7 @@ def _move(scene: dict, layer: dict, rng: Random, avoid: list, force: dict) -> di
         if not _on_canvas(get_layer(apply_ops(scene, [op]), layer["id"]), scene):
             continue
         step = {"op": "mark", "action": "move", "id": layer["id"], "form": form, "edits": [op], "spot": None,
-                "bend": rng.uniform(-0.15, 0.15)}  # fmt: skip
+                "bend": rng.uniform(-0.1, 0.1)}  # fmt: skip
         if form == "target box":
             if _crosses(_pad(moved, 0.04 * long_side), box) or any(_crosses(moved, b) for b in avoid):
                 continue
@@ -528,7 +528,7 @@ def _swap(scene: dict, layer: dict, pool: list, rng: Random, avoid: list, force:
         if math.dist(end_a, end_b) < 0.08 * long_side or math.dist(a, end_b) < math.dist(a, end_a):
             continue
         step = {"op": "mark", "action": "swap", "id": layer["id"], "with": other["id"], "form": form,
-                "referents": refs, "ends": (end_a, end_b), "bend": rng.uniform(-0.12, 0.12), "spot": None,
+                "referents": refs, "ends": (end_a, end_b), "bend": rng.uniform(-0.1, 0.1), "spot": None,
                 "edits": [op]}  # fmt: skip
         if form == "circles and line" or rng.random() < 0.35:
             text = rng.choice(SWAP_NOTES)
@@ -683,13 +683,13 @@ def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, backdrop=None)
     if action == "move":
         if step["form"] == "target box":
             strokes.box(pen, step["target"], color, width, rng, 0.5)
-        strokes.arrow_v3(pen, step["tail"], step["head"], color, width, rng, step["bend"])
+        strokes.firm_arrow(pen, step["tail"], step["head"], color, width, rng, step["bend"])
         if step.get("sign"):
             _draw_sign(pen, step, color, width, rng)
         return {"shape": step["form"]}
     if step.get("rays"):
         for tail, head in step["rays"]:
-            strokes.arrow_v3(pen, tail, head, color, width, rng, rng.uniform(-0.08, 0.08))
+            strokes.firm_arrow(pen, tail, head, color, width, rng, rng.uniform(-0.05, 0.05))
         if step.get("sign"):
             _draw_sign(pen, step, color, width, rng)
         return {"shape": "short arrows " + ("in" if step["way"] == "shrink" else "out")}
@@ -699,7 +699,7 @@ def draw(pen, scene: dict, step: dict, style: tuple, rng: Random, backdrop=None)
         return {"shape": "thick underline"}
     _draw_referent(pen, scene, layer, step["referent"], color, width, rng)
     if step["link"]:
-        strokes.arrow_v3(pen, step["tail"], step["head"], color, width, rng, step["bend"])
+        strokes.firm_arrow(pen, step["tail"], step["head"], color, width, rng, step["bend"])
     _draw_sign(pen, step, color, width, rng)
     return {"shape": f"{step['referent']['ref']} {step['link'] or 'beside'}"}
 

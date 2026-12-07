@@ -336,13 +336,48 @@ def write(draw, text: str, origin, height: float, color, width, rng: Random, fon
 # Generator v6: the action signs people draw beside a layer or at an arrow's other end (grammar.py).
 
 
+def firm_head(draw, tip, previous, length: float, color, width, rng: Random) -> None:
+    """A two-sided head at tip, pointing away from previous: both barbs, opening 40 to 60 degrees, each 25% to 35% of
+    the arrow's length and at least 2.5 pen widths (generator v6, whose short arrows read as hooks with _any_head)."""
+    angle = math.atan2(tip[1] - previous[1], tip[0] - previous[0])
+    size = max(2.5 * width, rng.uniform(0.25, 0.35) * length)
+    half = math.radians(rng.uniform(20, 30))
+    for side in (-1, 1):
+        spread = (half + math.radians(rng.uniform(-2, 2))) * side
+        end = (tip[0] - size * math.cos(angle + spread), tip[1] - size * math.sin(angle + spread))
+        _stroke(draw, _wobble(_line(tip, end, 8), rng, width * 0.1), color, width, rng)
+
+
+def _shaft(start, end, bend: float, rng: Random, width) -> list[tuple[float, float]]:
+    """A nearly straight shaft: bend capped at 0.1 of its length, a little tremor, exact ends."""
+    path = _wobble(_curve(start, end, max(-0.1, min(0.1, bend))), rng, width * 0.3)
+    path[0], path[-1] = start, end
+    return path
+
+
+def _aim(path, length: float):
+    """A point on path about a fifth of the arrow back from its end, so the head follows the shaft, not its tremor."""
+    for point in reversed(path[:-1]):
+        if math.dist(point, path[-1]) >= 0.2 * length:
+            return point
+    return path[0]
+
+
+def firm_arrow(draw, start, end, color, width, rng: Random, bend: float = 0.0) -> None:
+    """Generator v6's arrow: a nearly straight shaft and a two-sided head (firm_head)."""
+    length = math.dist(start, end)
+    path = _shaft(start, end, bend, rng, width)
+    hand(draw, path, color, width, rng)
+    firm_head(draw, end, _aim(path, length), length, color, width, rng)
+
+
 def double_arrow(draw, a, b, color, width, rng: Random, bend: float = 0.0) -> None:
     """A two-headed arrow from a to b, its heads exactly at a and b (strokes.swap shortens toward two centers)."""
-    path = _wobble(_curve(a, b, bend), rng, width * 0.5)
-    path[0], path[-1] = a, b
+    length = math.dist(a, b)
+    path = _shaft(a, b, bend, rng, width)
     hand(draw, path, color, width, rng)
-    _any_head(draw, b, path[-6], color, width, rng)
-    _any_head(draw, a, path[5], color, width, rng)
+    firm_head(draw, b, _aim(path, length), length * 0.6, color, width, rng)
+    firm_head(draw, a, _aim(path[::-1], length), length * 0.6, color, width, rng)
 
 
 def x_mark(draw, rect, color, width, rng: Random) -> None:

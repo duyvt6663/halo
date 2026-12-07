@@ -493,7 +493,7 @@ def test_v6_arrow_ends_touch_the_layer_and_the_sign():
             at_layer = step["head"] if link == "to" else step["tail"]
             sign_center = ((spot[0] + spot[2]) / 2, (spot[1] + spot[3]) / 2)
             assert math.dist(at_sign, sign_center) < math.dist(at_layer, sign_center)
-            assert math.dist(step["tail"], step["head"]) >= 0.04 * 768  # grammar.MIN_ARROW of the long side
+            assert math.dist(step["tail"], step["head"]) >= 0.06 * 768  # grammar.MIN_ARROW of the long side
             x0, y0, x1, y1 = step["referent"]["bbox"]
             assert (
                 x0 - 12 <= at_layer[0] <= x1 + 12 and y0 - 12 <= at_layer[1] <= y1 + 12
@@ -703,3 +703,28 @@ def test_v6_pen_stands_out_from_what_lies_under_the_mark():
                 assert markup.color_distance(chosen, under) >= grammar.PEN_CONTRAST
                 if markup.color_distance(pen, under) >= grammar.PEN_CONTRAST:
                     assert chosen == pen  # a pen that already stands out is kept
+
+
+def test_v42_mix_splits_sketch_rows_by_share_and_takes_v5_focus_rows(monkeypatch):
+    from . import build_data  # noqa: PLC0415
+
+    def row(version, seed, number, op):
+        call = {"function": {"name": "apply_patches", "arguments": json.dumps({"ops": [{"op": op, "id": "L1"}]})}}
+        messages = [{"role": "assistant", "tool_calls": [call]}]
+        return json.dumps({"id": f"v{version}-s{seed}-{number}", "messages": json.dumps(messages)}) + "\n"
+
+    built = []
+
+    def fake_build(per, seed, version, api, cache, prompt=None):
+        built.append((version, seed, per, prompt))
+        ops = ("move", "swap", "text", "color")
+        return [row(version, seed, n, ops[n % 4]) for n in range(1000 * per)]
+
+    monkeypatch.setattr(build_data, "_build", fake_build)
+    v6 = [row(6, 42, n, "remove") for n in range(3000)]
+    rows, counts = build_data._mix_v6(v6, {6: 0.55, 4: 0.30, 5: 0.15}, 3, 42, None, 6, 2000)
+    assert counts == {6: 1100, 4: 600, 5: 300} and len(rows) == 2000
+    focus = [json.loads(r)["id"] for r in rows if json.loads(r)["id"].startswith("v5")]
+    assert all(r.startswith("v5-s43-") for r in focus)
+    assert all(build_data._focus(r) for r in rows if json.loads(r)["id"].startswith("v5"))
+    assert {(v, s, p) for v, s, _, p in built} == {(4, 42, 6), (5, 43, 6)}

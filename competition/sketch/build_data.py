@@ -31,6 +31,14 @@ resizes), and train-v6-mix.jsonl: the sketch rows in the --mix shares (v6's rows
 rows of that generator on the same training designs, sampled to its share), as Muse rows, plus any replay rows, shuffled
 with the seed. --prompt 6 plays every row (and the replay rows that carry the sketch prompt) under
 markup.SYSTEM_PROMPT_V6, and writes "prompt": 6 into each test episode, so score-endpoint and eval.sh play it so.
+
+v4.2's mix (train-v42-mix.jsonl): 13,300 sketch rows, v6 55%, v4 30% and generator 5's focus rows 15% (requests with
+a swap or a word edit, seed 43, as v4.1's), plus every replay row v4.1 trained on (replay.jsonl, in train-v4-mix.jsonl,
+and v41/replay-v41.jsonl), all under prompt 6 (the replay rows carry no sketch prompt, so they stay as they are):
+
+    python -m competition.sketch.build_data --out competition/sketch/data/v42 --version 6 --train-only --prompt 6 \
+        --mix 6=0.55,4=0.30,5=0.15 --sketch-rows 13300 --replay competition/sketch/data/replay.jsonl \
+        --replay competition/sketch/data/v41/replay-v41.jsonl --mix-out competition/sketch/data/v42/train-v42-mix.jsonl
 """
 
 import argparse
@@ -167,21 +175,62 @@ def _weights(text: str) -> dict[int, float]:
     return weights
 
 
+# v4.1's generator-5 rows were its focus rows: requests holding a swap or a word edit, built with the training seed + 1
+# (--seed 43); a v6 mix that names generator 5 takes the same.
+FOCUS_SEED = {5: 1}
+
+
+def _focus(line: str) -> bool:
+    """A row whose reference edits hold a swap or a word edit (v4.1's generator-5 focus rows)."""
+    for message in json.loads(json.loads(line)["messages"]):
+        for call in message.get("tool_calls") or []:
+            if call["function"]["name"] == "apply_patches":
+                ops = json.loads(call["function"]["arguments"])["ops"]
+                return any(op["op"] in ("swap", "text") for op in ops)
+    return False
+
+
 def _mix_v6(
-    lines: list[str], weights: dict[int, float], per_design: int, seed: int, cache: Path, prompt: int | None = None
+    lines: list[str],
+    weights: dict[int, float],
+    per_design: int,
+    seed: int,
+    cache: Path,
+    prompt: int | None = None,
+    total: int | None = None,
 ) -> tuple[list, dict]:
-    """The v6 mix's sketch rows: v6's, then for each other generator its rows on the same designs, built at enough
-    requests per design and sampled down to its share."""
+    """The v6 mix's sketch rows. With total, each generator gets round(total x its share) rows (v6's sampled down from
+    lines); without, v6 keeps every row and the others are sized to it. Another generator's rows are built on the same
+    training designs (generator 5: its focus rows, seed + 1), at enough requests per design, and sampled down."""
+    whole = sum(weights.values())
+    if total:
+        want6 = round(total * weights[6] / whole)
+        if want6 > len(lines):
+            raise ValueError(f"--sketch-rows {total} wants {want6} v6 rows; raise --per-design ({len(lines)} built)")
+        lines = list(lines)
+        Random(f"{seed}/mix/6").shuffle(lines)
+        lines = lines[:want6]
     rows, counts = list(lines), {6: len(lines)}
     for version, share in sorted(weights.items()):
         if version == 6:
             continue
-        want = round(len(lines) * share / weights[6])
-        other = _build(max(1, math.ceil(per_design * share / weights[6])), seed, version, 2, cache, prompt)
+        want = round(total * share / whole) if total else round(len(lines) * share / weights[6])
+        per = max(1, math.ceil(per_design * want / len(lines))) * (4 if version in FOCUS_SEED else 1)
+        while True:
+            other = _build(per, seed + FOCUS_SEED.get(version, 0), version, 2, cache, prompt)
+            if version in FOCUS_SEED:
+                other = [line for line in other if _focus(line)]
+            if len(other) >= want or per >= 16:
+                break
+            per *= 2
         Random(f"{seed}/mix/{version}").shuffle(other)
         rows += other[:want]
         counts[version] = min(want, len(other))
     return rows, counts
+
+
+def _lines(path: Path) -> int:
+    return sum(1 for line in path.open(encoding="utf-8") if line.strip())
 
 
 def _sha(path: Path) -> str:
@@ -221,9 +270,14 @@ def main() -> None:
                         help="a test file whose designs to leave out: with a new --seed, fresh test items on designs that "
                              "test never used (competition/sketch/fresh_items.sh)")  # fmt: skip
     parser.add_argument("--eval-file", type=Path, default=None, help="where to write the test episodes")
-    parser.add_argument("--replay", type=Path, default=None,
+    parser.add_argument("--replay", type=Path, action="append", default=[],
                         help="with --version 4: write train-v4-mix.jsonl with these general replay rows; with --version "
-                             "6: add them to train-v6-mix.jsonl")  # fmt: skip
+                             "6: add them to the v6 mix (repeat for several files)")  # fmt: skip
+    parser.add_argument("--sketch-rows", type=int, default=None,
+                        help="with --version 6: the mix's sketch rows in all, split by the --mix shares (default: every "
+                             "v6 row, the others sized to it)")  # fmt: skip
+    parser.add_argument("--mix-out", type=Path, default=None,
+                        help="with --version 6: where to write the mix (default: --out/train-v6-mix.jsonl)")  # fmt: skip
     parser.add_argument("--prompt", type=int, default=None, choices=(4, 6),
                         help="API 2 system prompt version of every row built (the replay rows only if they carry the "
                              "sketch prompt) and of the test episodes: 4 (the default, markup.SYSTEM_PROMPT) or 6 "
@@ -256,6 +310,7 @@ def main() -> None:
     from .tasks import build_episode, eval_record  # noqa: PLC0415
 
     rows, extra = 0, {}
+    replay = "\n".join(path.read_text(encoding="utf-8").rstrip("\n") for path in args.replay)  # one file: as it was
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
     written = []
     if not args.eval_only:
@@ -266,17 +321,20 @@ def main() -> None:
         written += [plain_path, muse_path]
         if args.version == 4 and args.replay:
             old = _build(1, args.seed, 2, 2, cache, prompt)  # generator v2's requests, played under API 2
-            mix = _mix(lines + old, args.replay.read_text(encoding="utf-8"), args.seed, prompt)
+            mix = _mix(lines + old, replay, args.seed, prompt)
             mix_path = args.out / "train-v4-mix.jsonl"
             _publish(mix_path, mix)
             written.append(mix_path)
         if args.version == 6:
-            sketch, mixed = _mix_v6(lines, weights, args.per_design, args.seed, cache, prompt)
-            mix = _mix(sketch, args.replay.read_text(encoding="utf-8") if args.replay else "", args.seed, prompt)
-            mix_path = args.out / "train-v6-mix.jsonl"
+            sketch, mixed = _mix_v6(lines, weights, args.per_design, args.seed, cache, prompt, args.sketch_rows)
+            mix = _mix(sketch, replay, args.seed, prompt)
+            mix_path = args.mix_out or args.out / "train-v6-mix.jsonl"
+            mix_path.parent.mkdir(parents=True, exist_ok=True)
             _publish(mix_path, mix)
             written.append(mix_path)
             extra["mix_rows"] = {f"v{v}": n for v, n in mixed.items()}
+            extra["mix_rows"].update({path.name: _lines(path) for path in args.replay})
+            extra["mix_rows"]["total"] = len(mix)
     if args.train_only:
         if api == 2:
             _merge_caches(cache)
