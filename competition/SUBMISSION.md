@@ -10,7 +10,8 @@ update this file in the same commit as the manifest, and state no number here th
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
 - Best-use tracks: modal, lovable
-- Platforms used: Hugging Face Jobs (the final model, v4.1: training on 4x H200, 132 minutes, $49.29, and a first training run lost to full storage, $44.92; earlier, 6.7 H200-hours, about $33, for the v3 model), Modal (v4.1's replay data and evaluations on one H200; the previous entry, v4: training 95 minutes, $47.31, and its evaluations; earlier, 5.9 B200-hours and 3.3 H100-hours, $59.64, for the replay data, the model choice and the v1 and v2 runs), Lovable (the writeup)
+- Platforms used: Hugging Face Jobs (the final model, v4.1: training on 4x H200, 132 minutes, $49.29, and a first training run lost to full storage, $44.92; earlier, 6.7 H200-hours, about $33, for the v3 model), Modal (v4.1's replay data and evaluations on one H200; the previous entry, v4: training 95 minutes, $47.31, and its evaluations; earlier, 5.9 B200-hours and 3.3 H100-hours, $59.64, for the replay data, the model choice and the v1 and v2 runs; and the public demo, v4.1 on one H100 that shuts down when idle), Lovable (the writeup)
+- Demo: https://duy-le--halo-sketch-demo.us-east.modal.run (draw on a poster and v4.1 carries out the marks; the first request after a pause waits a few minutes for the GPU to start)
 - Team lead: @duyvt6663
 - Branch of the public fork that holds the final code: work
 
