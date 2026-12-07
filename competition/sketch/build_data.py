@@ -19,11 +19,23 @@ and a build that finds it there reuses it, so the same file gives the same rows 
 writes train-v4.jsonl and train-muse-v4.jsonl, eval-v4.jsonl (the frozen test designs with v4 marks), and
 train-v4-mix.jsonl: v4's Muse rows, generator v2's rows played under API 2 (one per design), and the replay rows,
 shuffled with the seed.
+
+Generator v6 (grammar.py: a referent such as an arrow pointing at a layer, plus an action written or drawn at its other
+end or beside it) builds the same way:
+
+    python -m competition.sketch.build_data --out competition/sketch/data/v42 --version 6 --eval-version 6 \
+        --mix 6=0.6,4=0.4 [--replay replay.jsonl]
+
+writes train-v6.jsonl and train-muse-v6.jsonl, eval-v6.jsonl (the frozen test designs with v6 marks, no noteless
+resizes), and train-v6-mix.jsonl: the sketch rows in the --mix shares (v6's rows and, for each other generator named,
+rows of that generator on the same training designs, sampled to its share), as Muse rows, plus any replay rows, shuffled
+with the seed.
 """
 
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -113,6 +125,32 @@ def _mix(rows: list[str], replay: str, seed: int) -> list[str]:
     return mix
 
 
+def _weights(text: str) -> dict[int, float]:
+    """--mix "6=0.6,4=0.4": each generator's share of the mix's sketch rows."""
+    weights = {}
+    for part in text.split(","):
+        version, _, share = part.partition("=")
+        weights[int(version)] = float(share)
+    if 6 not in weights or any(v < 4 or v > 6 or w <= 0 for v, w in weights.items()):
+        raise ValueError("--mix names generator 6 and others of 4 to 6 (API 2), each with a positive share")
+    return weights
+
+
+def _mix_v6(lines: list[str], weights: dict[int, float], per_design: int, seed: int, cache: Path) -> tuple[list, dict]:
+    """The v6 mix's sketch rows: v6's, then for each other generator its rows on the same designs, built at enough
+    requests per design and sampled down to its share."""
+    rows, counts = list(lines), {6: len(lines)}
+    for version, share in sorted(weights.items()):
+        if version == 6:
+            continue
+        want = round(len(lines) * share / weights[6])
+        other = _build(max(1, math.ceil(per_design * share / weights[6])), seed, version, 2, cache)
+        Random(f"{seed}/mix/{version}").shuffle(other)
+        rows += other[:want]
+        counts[version] = min(want, len(other))
+    return rows, counts
+
+
 def _sha(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -128,14 +166,19 @@ def main() -> None:
     parser.add_argument("--eval-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--version", type=int, default=1, choices=(1, 2, 3, 4, 5),
-        help="generator version of the training rows (5: v4 weighted to swaps and word edits, for v4.1)",
+        "--version",
+        type=int,
+        default=1,
+        choices=(1, 2, 3, 4, 5, 6),
+        help="generator version of the training rows (5: v4 weighted to swaps and word edits, for v4.1; 6: v4's marks "
+        "and grammar.py's referent-plus-action marks, for v4.2)",
     )
     parser.add_argument("--api", type=int, default=None, choices=(1, 2),
                         help="tool API the training rows are played under (default: 2 for generator v4, else 1)")  # fmt: skip
-    parser.add_argument("--eval-version", type=int, default=1, choices=(1, 2, 3, 4),
-                        help="generator of the test episodes: 1 is the frozen test set (eval.jsonl); 3 and 4 write "
-                             "eval-v3.jsonl and eval-v4.jsonl, the same test designs with messier, human-like marks")  # fmt: skip
+    parser.add_argument("--eval-version", type=int, default=1, choices=(1, 2, 3, 4, 6),
+                        help="generator of the test episodes: 1 is the frozen test set (eval.jsonl); 3, 4 and 6 write "
+                             "eval-v3.jsonl, eval-v4.jsonl and eval-v6.jsonl, the same test designs with messier, "
+                             "human-like marks (6: no noteless resizes, whose size the marks don't fix)")  # fmt: skip
     parser.add_argument("--eval-api", type=int, default=None, choices=(1, 2),
                         help="tool API of the test episodes (default: 2 for generator v4, else 1); "
                              "--eval-version 1 --eval-api 2 writes eval-v1-api2.jsonl, the frozen requests under API 2")  # fmt: skip
@@ -146,13 +189,21 @@ def main() -> None:
                              "test never used (competition/sketch/fresh_items.sh)")  # fmt: skip
     parser.add_argument("--eval-file", type=Path, default=None, help="where to write the test episodes")
     parser.add_argument("--replay", type=Path, default=None,
-                        help="with --version 4: write train-v4-mix.jsonl with these general replay rows")  # fmt: skip
+                        help="with --version 4: write train-v4-mix.jsonl with these general replay rows; with --version "
+                             "6: add them to train-v6-mix.jsonl")  # fmt: skip
+    parser.add_argument("--mix", default="6=0.6,4=0.4",
+                        help="with --version 6: each generator's share of train-v6-mix.jsonl's sketch rows, e.g. "
+                             "6=0.6,4=0.4 (the default) or 6=0.6,4=0.25,5=0.15")  # fmt: skip
     args = parser.parse_args()
     api, eval_api = _api(args.version, args.api), _api(args.eval_version, args.eval_api)
-    if (args.version >= 4 and api == 1 and not args.eval_only) or (args.eval_version == 4 and eval_api == 1):
+    if (args.version >= 4 and api == 1 and not args.eval_only) or (args.eval_version >= 4 and eval_api == 1):
         parser.error("generator v4 needs tool API 2 (its text, colour and style edits don't exist in API 1)")
-    if args.replay and args.version != 4:
-        parser.error("--replay builds the v4 mix; use it with --version 4")
+    if args.replay and args.version not in (4, 6):
+        parser.error("--replay builds the v4 or v6 mix; use it with --version 4 or 6")
+    try:
+        weights = _weights(args.mix) if args.version == 6 else None
+    except ValueError as error:
+        parser.error(str(error))
     suffix = ("" if args.version == 1 else f"-v{args.version}") + ("-api2" if api == 2 and args.version < 4 else "")
     if api == 2 and args.version < 4 and not suffix.startswith("-v"):
         suffix = "-v1" + suffix
@@ -164,7 +215,7 @@ def main() -> None:
     from .crello import iter_designs  # noqa: PLC0415
     from .tasks import build_episode, eval_record  # noqa: PLC0415
 
-    rows = 0
+    rows, extra = 0, {}
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
     written = []
     if not args.eval_only:
@@ -179,11 +230,18 @@ def main() -> None:
             mix_path = args.out / "train-v4-mix.jsonl"
             _publish(mix_path, mix)
             written.append(mix_path)
+        if args.version == 6:
+            sketch, mixed = _mix_v6(lines, weights, args.per_design, args.seed, cache)
+            mix = _mix(sketch, args.replay.read_text(encoding="utf-8") if args.replay else "", args.seed)
+            mix_path = args.out / "train-v6-mix.jsonl"
+            _publish(mix_path, mix)
+            written.append(mix_path)
+            extra["mix_rows"] = {f"v{v}": n for v, n in mixed.items()}
     if args.train_only:
         if api == 2:
             _merge_caches(cache)
             written.append(cache)
-        sys.stdout.write(json.dumps({"train_rows": rows, **{p.name: _sha(p) for p in written}}) + "\n")
+        sys.stdout.write(json.dumps({"train_rows": rows, **extra, **{p.name: _sha(p) for p in written}}) + "\n")
         return
     if eval_api == 2:
         from . import markup  # noqa: PLC0415
@@ -200,7 +258,9 @@ def main() -> None:
         for design in iter_designs(path, rich=eval_api == 2):
             if design["id"] in used:
                 continue
-            episode = build_episode(design, 0, args.seed + 1000, version=args.eval_version)
+            episode = build_episode(
+                design, 0, args.seed + 1000, version=args.eval_version, exact=args.eval_version == 6
+            )
             if episode is None:
                 continue
             episode["api"] = eval_api
@@ -216,7 +276,7 @@ def main() -> None:
     if api == 2 or eval_api == 2:
         _merge_caches(cache)
         written.append(cache)
-    report = {"train_rows": rows, "eval_episodes": made}
+    report = {"train_rows": rows, **extra, "eval_episodes": made}
     report.update({p.name: _sha(p) for p in [*written, eval_path]})
     sys.stdout.write(json.dumps(report) + "\n")
 

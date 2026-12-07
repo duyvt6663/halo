@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import unittest
 
 from PIL import Image
@@ -393,3 +394,262 @@ def test_mix_keeps_an_unterminated_last_replay_row():
     row = json.dumps({"id": "r", "messages": json.dumps([]), "tools": "[]"}) + "\n"
     mix = build_data._mix([row], '{"id": "a"}\n{"id": "b"}', 0)
     assert len(mix) == 3 and all(json.loads(line) for line in mix)
+
+
+# ---------------------------------------------------------------- generator v6 (grammar.py)
+
+# Training rows of generators 1 to 5 on the synthetic designs (seed 5, requests 0 to 39), images left out, as they were
+# before generator v6 existed: v6 must not change a byte of them.
+V1_TO_V5_ROWS = {
+    1: "2d606e8b3d92b562",
+    2: "be0f47363d1c39db",
+    3: "d8e9b545ea59ff5c",
+    4: "63b47a7f32026e0e",
+    5: "efd99855d029d0e5",
+}
+
+
+def _rows_digest(version: int) -> str:
+    import hashlib  # noqa: PLC0415
+
+    from .tasks import training_row  # noqa: PLC0415
+
+    digest = hashlib.sha256()
+    for index in range(40):
+        episode = build_episode(_rich_design() if version >= 4 else _design(), index, 5, version=version)
+        if episode is None:
+            digest.update(b"-")
+            continue
+        messages = json.loads(training_row(episode)["messages"])
+        messages[1]["content"] = [part for part in messages[1]["content"] if part["type"] != "image"]
+        digest.update(json.dumps(messages).encode())
+    return digest.hexdigest()[:16]
+
+
+def test_generators_1_to_5_are_unchanged(tmp_path, monkeypatch):
+    _word_cache(tmp_path, monkeypatch)
+    assert {version: _rows_digest(version) for version in V1_TO_V5_ROWS} == V1_TO_V5_ROWS
+
+
+def _one_step_episode(scene, step, seed=0):
+    """A request holding one v6 gesture, drawn (every mark must leave ink) and ready to play."""
+    from random import Random  # noqa: PLC0415
+
+    from .tasks import _draw_v3  # noqa: PLC0415
+
+    image, notes, marks = _draw_v3(scene, [step], Random(seed), check_ink=True)
+    return {"id": "t", "design": "synthetic", "title": "t", "scene": scene, "image": image, "api": 2,
+            "instruction": "Apply my sketch.", "edits": step["edits"], "steps": [step], "gestures": notes,
+            "marks": marks}  # fmt: skip
+
+
+def _plays(episode) -> str:
+    """Play the reference trajectory; assert it passes and return its plan."""
+    played = play(episode, planned_policy(episode))
+    assert grade(episode, played["scene"])["success"], episode["edits"]
+    return next(m.get("content") for m in played["messages"] if m["role"] == "assistant" and m.get("tool_calls")
+                and m["tool_calls"][0]["function"]["name"] == "apply_patches")  # fmt: skip
+
+
+def _forms(action, layer_id, force, scene=None, tries=60, exact=False):
+    """Steps of one action and forced form on the rich fixture, over many seeds."""
+    from random import Random  # noqa: PLC0415
+
+    from . import grammar  # noqa: PLC0415
+
+    scene = scene or _rich_design()
+    layer = get_layer(scene, layer_id)
+    pool = [lay for lay in scene["layers"] if lay["editable"]]
+    steps = [grammar.sample(scene, layer, action, pool, Random(seed), [], exact, dict(force)) for seed in range(tries)]
+    return [step for step in steps if step is not None]
+
+
+def _written_size(text: str) -> int:
+    if text.endswith("%"):
+        return 100 + int(text[:-1]) if text[0] in "+-" else int(text[:-1])
+    return round(float(text.strip("x")) * 100)
+
+
+def test_v6_remove_signs_at_either_end_of_the_arrow_or_beside_remove_the_layer():
+    seen = set()
+    for link in ("to", "from", None):
+        for sign in ("X", "delete", "del", "remove", "cross"):
+            steps = _forms("remove", "L6", {"link": link, "sign": sign}, tries=12)
+            assert steps, (link, sign)
+            for step in steps[:3]:
+                assert step["edits"] == [{"op": "remove", "id": "L6"}]
+                assert bool(step.get("tail")) == bool(link)
+                plan = _plays(_one_step_episode(_rich_design(), step))
+                assert "picks the layer" in plan and "remove the graphic (L6)" in plan
+                seen.add((link, step["sign"]["kind"]))
+    assert len(seen) == 6
+
+
+def test_v6_arrow_ends_touch_the_layer_and_the_sign():
+    for link in ("to", "from"):
+        for step in _forms("remove", "L4", {"link": link, "ref": "arrow" if link == "to" else "box"}, tries=20):
+            spot = step["spot"]
+            at_sign = step["tail"] if link == "to" else step["head"]
+            at_layer = step["head"] if link == "to" else step["tail"]
+            sign_center = ((spot[0] + spot[2]) / 2, (spot[1] + spot[3]) / 2)
+            assert math.dist(at_sign, sign_center) < math.dist(at_layer, sign_center)
+            x0, y0, x1, y1 = step["referent"]["bbox"]
+            assert (
+                x0 - 12 <= at_layer[0] <= x1 + 12 and y0 - 12 <= at_layer[1] <= y1 + 12
+            )  # on or just off the outline
+
+
+def test_v6_written_sizes_match_the_reference_percent():
+    texts = set()
+    for layer_id in ("L4", "L6", "L2"):
+        for step in _forms("resize", layer_id, {"rays": False, "link": None}, tries=80):
+            sign, percent = step["sign"], step["edits"][0]["percent"]
+            texts.add(sign["text"][-1] + ("arrow" if sign.get("arrow") else ""))
+            if sign.get("noteless"):
+                assert percent == {"shrink": 75, "grow": 130}[sign["noteless"]]
+                continue
+            assert _written_size(sign["text"]) == percent, sign
+            if sign.get("arrow"):
+                assert (sign["arrow"] == "down") == (percent < 100)
+    assert {"%", "%arrow", "x"} <= texts
+
+
+def test_v6_short_arrows_shrink_inward_and_grow_outward():
+    for way in ("shrink", "grow"):
+        for noted in (True, False):
+            steps = _forms("resize", "L4", {"rays": True, "way": way, "noted": noted}, tries=20)
+            assert steps
+            for step in steps:
+                percent = step["edits"][0]["percent"]
+                assert (percent < 100) == (way == "shrink")
+                assert len(step["rays"]) >= 3
+                cx, cy = 180, 400  # L4's center
+                for tail, head in step["rays"]:
+                    inward = math.dist(head, (cx, cy)) < math.dist(tail, (cx, cy))
+                    assert inward == (way == "shrink")
+                if noted:
+                    assert _written_size(step["sign"]["text"]) == percent
+                else:
+                    assert step["sign"] is None and percent == {"shrink": 75, "grow": 130}[way]
+            _plays(_one_step_episode(_rich_design(), steps[0]))
+
+
+def test_v6_colour_signs_give_the_colour_they_show():
+    from .markup import CSS_COLORS  # noqa: PLC0415
+
+    for layer_id in ("L2", "L6"):
+        for how in ("hex", "name", "dot", "scribble", "this"):
+            steps = _forms("color", layer_id, {"sign": how}, tries=10)
+            assert steps, (layer_id, how)
+            for step in steps:
+                edit, sign = step["edits"][0], step["sign"]
+                assert edit["op"] == "color" and edit["id"] == layer_id
+                shown = {"hex": sign.get("text", "").lower(), "name": CSS_COLORS.get(sign.get("text")),
+                         "dot": sign.get("color"), "scribble": sign.get("color"), "this": sign.get("pen")}[how]  # fmt: skip
+                assert shown == edit["color"], (how, sign, edit)
+            _plays(_one_step_episode(_rich_design(), steps[0]))
+
+
+def test_v6_style_signs_give_their_style():
+    caps = _rich_design()
+    get_layer(caps, "L3")["caps"] = True
+    cases = [
+        ("bold", "bold", {"bold": True}), ("bold", "B", {"bold": True}),
+        ("bold", "thick underline", {"bold": True}), ("italic", "italic", {"italic": True}),
+        ("italic", "ital", {"italic": True}), ("italic", "slant", {"italic": True}),
+        ("upper", "CAPS", {"case": "upper"}), ("upper", "ABC", {"case": "upper"}),
+        ("lower", "lower", {"case": "none"}), ("align", "icon", None), ("align", "note", None),
+    ]  # fmt: skip
+    for style, sign, fields in cases:
+        steps = _forms(
+            "style", "L3", {"style": style, "sign": sign}, scene=caps if style == "lower" else None, tries=10
+        )
+        assert steps, (style, sign)
+        edit = steps[0]["edits"][0]
+        assert edit["op"] == "style" and edit["id"] == "L3"
+        if fields:
+            assert {k: v for k, v in edit.items() if k not in ("op", "id")} == fields
+        else:
+            assert edit["align"] in ("center", "right")
+            if sign == "icon":
+                assert steps[0]["sign"]["align"] == edit["align"]
+        _plays(_one_step_episode(caps if style == "lower" else _rich_design(), steps[0]))
+
+
+def test_v6_moves_bare_here_and_target_box():
+    scene = _rich_design()
+    others = [lay for lay in scene["layers"] if lay["editable"] and lay["id"] != "L6"]
+    for form in ("bare", "here", "target box"):
+        steps = _forms("move", "L6", {"move": form}, tries=10)
+        assert steps, form
+        for step in steps:
+            edit = step["edits"][0]
+            moved = get_layer(apply_ops(scene, step["edits"]), "L6")
+            if form == "target box":
+                t = step["target"]
+                center = (moved["x"] + moved["width"] / 2, moved["y"] + moved["height"] / 2)
+                assert math.dist(center, ((t[0] + t[2]) / 2, (t[1] + t[3]) / 2)) <= 1
+            else:
+                assert round(step["head"][0] - step["tail"][0]) == edit["dx"]
+                assert round(step["head"][1] - step["tail"][1]) == edit["dy"]
+                assert not any(lay["x"] <= step["head"][0] <= lay["x"] + lay["width"]
+                               and lay["y"] <= step["head"][1] <= lay["y"] + lay["height"] for lay in others)  # fmt: skip
+                assert (form == "here") == bool(step.get("sign"))
+        _plays(_one_step_episode(scene, steps[0]))
+
+
+def test_v6_swaps():
+    for form in ("circles and two-headed arrow", "circles and line", "two-headed arrow"):
+        steps = _forms("swap", "L4", {"swap": form}, tries=10)
+        assert steps, form
+        assert steps[0]["edits"] == [{"op": "swap", "id": "L4", "with": "L5"}]
+        if form == "circles and line":
+            assert all(step.get("sign") for step in steps)  # a bare line between circles always says "swap"
+        _plays(_one_step_episode(_rich_design(), steps[0]))
+
+
+def test_v6_requests_mix_marks_contrast_arrows_and_pass(tmp_path, monkeypatch):
+    from . import grammar  # noqa: PLC0415
+
+    _word_cache(tmp_path, monkeypatch)
+    actions, contrast, noteless = set(), 0, 0
+    for index in range(150):
+        episode = build_episode(_rich_design(), index, 3, version=6)
+        if episode is None:
+            continue
+        plan = _plays(episode)
+        marks = [step for step in episode["steps"] if step["op"] == "mark"]
+        actions |= {step["action"] for step in marks}
+        contrast += any(map(grammar.has_arrow, marks)) and any(step.get("form") == "bare" for step in marks)
+        noteless += any((step.get("sign") or {}).get("noteless") or (step.get("rays") and not step.get("sign"))
+                        for step in marks)  # fmt: skip
+        assert all(step["op"] != "mark" or "picks the layer" in plan or step["action"] in ("move", "swap")
+                   or step.get("rays") or step["sign"]["kind"] == "thick underline" for step in marks)  # fmt: skip
+    assert actions == set(grammar.ACTIONS)
+    assert contrast >= 5 and noteless > 0
+
+
+def test_v6_exact_leaves_out_noteless_resizes(tmp_path, monkeypatch):
+    _word_cache(tmp_path, monkeypatch)
+    resizes = 0
+    for index in range(150):
+        episode = build_episode(_rich_design(), index, 9, version=6, exact=True)
+        if episode is None:
+            continue
+        for step in episode["steps"]:
+            if step["op"] == "mark" and step["action"] == "resize":
+                resizes += 1
+                assert step["sign"] and not step["sign"].get("noteless")
+    assert resizes > 0
+
+
+def test_build_data_mix_weights():
+    import pytest  # noqa: PLC0415
+
+    from . import build_data  # noqa: PLC0415
+
+    assert build_data._weights("6=0.6,4=0.4") == {6: 0.6, 4: 0.4}
+    assert build_data._weights("6=0.6,4=0.25,5=0.15") == {6: 0.6, 4: 0.25, 5: 0.15}
+    for bad in ("4=1", "6=0.5,2=0.5", "6=0"):
+        with pytest.raises(ValueError):
+            build_data._weights(bad)

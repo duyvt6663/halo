@@ -331,3 +331,90 @@ def write(draw, text: str, origin, height: float, color, width, rng: Random, fon
                 points = points * 2
             _stroke(draw, _wobble(_dense(points, 3.0), rng, pen * 0.15), color, pen, rng)
         cursor += advance * rng.uniform(0.95, 1.1)
+
+
+# Generator v6: the action signs people draw beside a layer or at an arrow's other end (grammar.py).
+
+
+def double_arrow(draw, a, b, color, width, rng: Random, bend: float = 0.0) -> None:
+    """A two-headed arrow from a to b, its heads exactly at a and b (strokes.swap shortens toward two centers)."""
+    path = _wobble(_curve(a, b, bend), rng, width * 0.5)
+    path[0], path[-1] = a, b
+    hand(draw, path, color, width, rng)
+    _any_head(draw, b, path[-6], color, width, rng)
+    _any_head(draw, a, path[5], color, width, rng)
+
+
+def x_mark(draw, rect, color, width, rng: Random) -> None:
+    """A small hand-drawn X or ✗ (the second stroke longer and bowed) filling rect."""
+    x0, y0, x1, y1 = rect
+    if rng.random() < 0.5:
+        first = ((x0, y0), (x1, y1))
+        second = ((x1, y0), (x0, y1))
+    else:  # a ballot ✗: a short stroke down to the right, a long one up to the right
+        first = ((x0 + (x1 - x0) * 0.15, y0 + (y1 - y0) * 0.35), (x1 - (x1 - x0) * 0.2, y1))
+        second = ((x1, y0 - (y1 - y0) * 0.1), (x0, y1 - (y1 - y0) * 0.05))
+    for a, b in (first, second):
+        _stroke(draw, _wobble(_curve(a, b, rng.uniform(-0.12, 0.12), 16), rng, width * 0.3), color, width, rng)
+
+
+def updown(draw, rect, up: bool, color, width, rng: Random) -> None:
+    """A short vertical arrow (↑ or ↓) filling rect, written before a size."""
+    x0, y0, x1, y1 = rect
+    cx = (x0 + x1) / 2 + rng.uniform(-0.1, 0.1) * (x1 - x0)
+    top, bottom = (cx, y0), (cx + rng.uniform(-0.08, 0.08) * (x1 - x0), y1)
+    tail, tip = (bottom, top) if up else (top, bottom)
+    pen = max(2, round(width * 0.75))
+    _stroke(draw, _wobble(_line(tail, tip, 12), rng, pen * 0.2), color, pen, rng)
+    angle = math.atan2(tip[1] - tail[1], tip[0] - tail[0])
+    size = (y1 - y0) * rng.uniform(0.35, 0.45)
+    for side in (-1, 1):
+        spread = math.radians(rng.uniform(32, 45)) * side
+        end = (tip[0] - size * math.cos(angle + spread), tip[1] - size * math.sin(angle + spread))
+        _stroke(draw, _wobble(_line(tip, end, 6), rng, pen * 0.1), color, pen, rng)
+
+
+def dot(draw, rect, color, width, rng: Random) -> None:
+    """A swatch dot: a filled, slightly lopsided blob in color, gone over with the pen."""
+    x0, y0, x1, y1 = rect
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+    phase = rng.uniform(0, math.tau)
+    outline = [
+        (
+            cx + rx * (1 + 0.08 * math.sin(3 * t + phase)) * math.cos(t),
+            cy + ry * (1 + 0.08 * math.cos(2 * t + phase)) * math.sin(t),
+        )
+        for t in (math.tau * i / 40 for i in range(40))
+    ]
+    draw.polygon(outline, fill=color)
+    _stroke(draw, _wobble(outline + outline[:2], rng, width * 0.2), color, max(2, width - 1), rng)
+
+
+def slanted_box(draw, rect, color, width, rng: Random) -> None:
+    """Italic drawn as a picture: a parallelogram leaning right, hatched with slanted lines, filling rect."""
+    x0, y0, x1, y1 = rect
+    lean = (x1 - x0) * rng.uniform(0.22, 0.32)
+    corners = [(x0 + lean, y0), (x1, y0), (x1 - lean, y1), (x0, y1), (x0 + lean, y0)]
+    jitter = width * 0.4
+    corners = [(x + rng.uniform(-jitter, jitter), y + rng.uniform(-jitter, jitter)) for x, y in corners]
+    _stroke(draw, _wobble(_dense(corners, 3.0), rng, width * 0.2), color, width, rng)
+    lines = rng.randint(3, 6)
+    for k in range(1, lines + 1):
+        t = k / (lines + 1)
+        top = (x0 + lean + (x1 - x0 - lean) * t - lean * 0.1, y0 + width)
+        bottom = (x0 + (x1 - x0 - lean) * t + lean * 0.1, y1 - width)
+        _stroke(draw, _wobble(_line(top, bottom, 8), rng, width * 0.2), color, max(2, width - 1), rng)
+
+
+def align_icon(draw, rect, align: str, color, width, rng: Random) -> None:
+    """Alignment drawn as a toolbar icon: three or four short lines of varied length set flush left, centred or
+    flush right in rect."""
+    x0, y0, x1, y1 = rect
+    rows = rng.choice((3, 4))
+    for k in range(rows):
+        y = y0 + (y1 - y0) * (k + 0.5) / rows
+        length = (x1 - x0) * (1.0 if k % 2 == 0 else rng.uniform(0.5, 0.7))
+        a = {"left": x0, "center": (x0 + x1 - length) / 2, "right": x1 - length}[align]
+        _stroke(draw, _wobble(_line((a, y), (a + length, y + rng.uniform(-0.5, 0.5) * width), 10), rng, width * 0.2),
+                color, width, rng)  # fmt: skip

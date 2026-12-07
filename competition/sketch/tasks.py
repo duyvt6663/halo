@@ -6,7 +6,7 @@ import json
 import math
 from random import Random
 
-from . import markup, strokes
+from . import grammar, markup, strokes
 from .crello import compose
 from .scene import (  # noqa: F401 - re-exported: callers import these from tasks
     FIELDS,
@@ -165,6 +165,11 @@ GENERATORS = {
 # 67%, word edits 61%, a colour name alone 64%, italic notes 82%): swaps 42 of 100 layer edits (v4: 30), and word
 # deletions, insertions, colour and italic up among the markup kinds. The test sets stay on v4.
 GENERATORS[5] = {**GENERATORS[4], "kinds": (24, 22, 12, 42), "markup_kinds": (30, 14, 20, 4, 4, 6, 4, 14)}
+# v6 (v4.2), after E16's human drawings: v4's marks, and on most layers grammar.py's referent-plus-action marks (an "X"
+# with an arrow to the layer, "↓75%" by a circled layer, short arrows around it, a hex code by a boxed text, ...).
+# actions weights remove, resize, color, style, move, swap; contrast_share adds a bare move arrow to a request that
+# has an arrow meaning something else, when it has no move yet.
+GENERATORS[6] = {**GENERATORS[4], "grammar_share": 0.7, "actions": (18, 30, 16, 16, 10, 10), "contrast_share": 0.8}
 
 
 def _draw(scene: dict, ops: list[dict], rng: Random, version: int = 1):
@@ -234,7 +239,7 @@ def _union(layers: list[dict]) -> tuple[float, float, float, float]:
 def expand(step: dict, scene: dict) -> list[dict]:
     """The per-layer edits of one gesture. A group gesture (generator v3) applies to each circled layer: the same move,
     removal, or a scale about the group's center (each layer resized, and its center moved away from the group's)."""
-    if step["op"] == "markup":
+    if step["op"] in ("markup", "mark"):
         return step["edits"]
     if step["op"] != "group":
         return [step]
@@ -416,6 +421,10 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
             notes.append(f"{op['kind'].replace('_', ' ')} on {op.get('id', 'an empty spot')}")
             marks.append(markup.draw(pen, scene, op, (text_height, font, color, width), rng, avoid))
             continue
+        if op["op"] == "mark":  # v6: a referent and an action (grammar.py)
+            notes.append(f"{op['action']} mark on {op['id']}")
+            marks.append(grammar.draw(pen, scene, op, (text_height, font, color, width), rng))
+            continue
         if op["op"] == "group":
             notes.append(f"circle around {len(op['ids'])} layers ({', '.join(op['ids'])}): {op['kind']} them")
             marks.append(_draw_group(pen, scene, op, (text_height, font, color, width), rng, avoid))
@@ -525,6 +534,8 @@ def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     """The area a gesture's strokes cover, so two gestures in one request never cross."""
     if op["op"] == "markup":
         return markup.footprint(scene, op)
+    if op["op"] == "mark":
+        return grammar.footprint(scene, op)
     if op["op"] == "group":
         feet = [_footprint(scene, each) for each in expand(op, scene)]
         x0, y0 = min(f[0] for f in feet), min(f[1] for f in feet)
@@ -546,8 +557,11 @@ def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
     return x0 - pad, y0 - pad, x1 + pad, y1 + pad
 
 
-def build_episode(design: dict, index: int, seed: int, edits: int | None = None, version: int = 1) -> dict | None:
-    """One request on one design: 1 to 3 gestures (1 to 5 in generator v3) on distinct layers, an image, and the reference edits."""
+def build_episode(
+    design: dict, index: int, seed: int, edits: int | None = None, version: int = 1, exact: bool = False
+) -> dict | None:
+    """One request on one design: 1 to 3 gestures (1 to 5 in generator v3) on distinct layers, an image, and the reference edits.
+    exact (generator v6's test files) leaves out the marks that don't fix their edit: resizes with no size written."""
     gen = GENERATORS[version]
     rng = Random(f"{seed}/{design['id']}/{index}")
     count = edits or rng.choices(range(1, len(gen["counts"]) + 1), weights=gen["counts"])[0]
@@ -572,6 +586,13 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
         if layer["id"] in used:
             continue
         op = None
+        if gen.get("grammar_share") and not layer.get("_markup_only") and rng.random() < gen["grammar_share"]:
+            op = _sample_mark(design, layer, ops, pool, used, gen, rng, exact)
+            if op is not None:
+                ops.append(op)
+                used |= {op["id"], op.get("with", op["id"])}
+                _add_contrast(design, ops, pool, used, gen, rng, exact)
+                continue
         if gen.get("markup_share") and rng.random() < gen["markup_share"]:
             for _ in range(3):  # word edits need a text Tesseract could place: try other kinds before giving up
                 kind = rng.choices(markup.TEXT_KINDS, weights=gen["markup_kinds"])[0]
@@ -650,6 +671,45 @@ def build_episode(design: dict, index: int, seed: int, edits: int | None = None,
         "gestures": notes,
         "marks": marks if gen["plan_points"] else None,
     }
+
+
+def _fits(design: dict, op: dict, ops: list[dict]) -> bool:
+    """A new gesture's ink stays clear of the others', and the request keeps to apply_patches' 8 edits."""
+    return not any(_crosses(_footprint(design, op), _footprint(design, other)) for other in ops) and (
+        sum(len(expand(each, design)) for each in [*ops, op]) <= 8
+    )
+
+
+def _add_contrast(design: dict, ops: list, pool: list, used: set, gen: dict, rng: Random, exact: bool) -> None:
+    """v6: when a gesture's arrow means something other than a move and the request has no move yet, add (at
+    contrast_share) a bare move arrow on another layer, so the model must read both ends of every arrow."""
+    if (
+        not grammar.has_arrow(ops[-1])
+        or any(grammar.is_move(op) for op in ops)
+        or rng.random() >= gen["contrast_share"]
+    ):
+        return
+    feet = [_footprint(design, other) for other in ops]
+    for layer in pool:
+        if layer["id"] in used or layer.get("_markup_only"):
+            continue
+        op = grammar.sample(design, layer, "move", [], rng, feet, exact, {"move": "bare"})
+        if op is not None and _fits(design, op, ops):
+            ops.append(op)
+            used.add(op["id"])
+            return
+
+
+def _sample_mark(design: dict, layer: dict, ops: list, pool: list, used: set, gen: dict, rng: Random, exact: bool):
+    """A v6 gesture (grammar.py) on layer: up to three actions tried, each laid out clear of the request's others."""
+    free = [p for p in pool if p["id"] not in used and not p.get("_markup_only")]
+    feet = [_footprint(design, other) for other in ops]
+    for _ in range(3):
+        action = rng.choices(grammar.ACTIONS, weights=gen["actions"])[0]
+        op = grammar.sample(design, layer, action, free, rng, feet, exact)
+        if op is not None and _fits(design, op, ops):
+            return op
+    return None
 
 
 def grade(episode: dict, scene: dict | None) -> dict:
@@ -765,6 +825,8 @@ def _describe(op: dict, scene: dict, mark: dict | None = None) -> str:
     in image pixels, before the edit it reads (I15)."""
     if op["op"] == "markup":
         return markup.describe(op, scene, mark)
+    if op["op"] == "mark":
+        return grammar.describe(op, scene, mark)
     if op["op"] == "group":
         names = ", ".join(f"the {get_layer(scene, i)['label']} ({i})" for i in op["ids"])
         note = mark.get("note")
@@ -837,6 +899,8 @@ def planned_policy(episode: dict):
             return " and the ".join(get_layer(episode["scene"], i)["label"] for i in ids)
 
         def said(op):
+            if op["op"] == "mark":
+                return grammar.said(op, episode["scene"])
             if op["op"] == "markup":
                 return f'added "{op["text"]}"' if op["kind"] == "add_text" else f"edited the {labels(op)}"
             return f"{verbs[op.get('kind', op['op'])]} the {labels(op)}"
