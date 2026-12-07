@@ -211,7 +211,7 @@ def web():
     @api.get("/api/designs")
     def listing() -> list[dict]:
         return [{"id": d["id"], "width": d["width"], "height": d["height"], "title": d.get("title", "")}
-                for d in designs.values()]  # fmt: skip
+                for d in designs.values() if d.get("listed", True)]  # fmt: skip  # human-marks designs: /api/sketch only
 
     @api.get("/api/design/{design_id}.jpg")
     def design_image(design_id: str) -> Response:
