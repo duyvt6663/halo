@@ -33,7 +33,7 @@ from competition.sketch.infra.modal_images import halo_vllm_image  # noqa: E402,
 MODEL = "meta-models/Muse-Glimmer-30B"
 REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 ADAPTER = "obello-duy/halo-sketch-muse-glimmer-30b-lora"
-ADAPTER_REVISION = "92d7cdc9311f7da895763da95503db29f42a1e7c"  # v4.1, the entry
+ADAPTER_REVISION = "4fd2eaaa6c21e9fc86d79930185146424af7b3cd"  # the entry: v4.1 at 0.8 strength (lora_alpha 102, E29)
 DESIGNS = Path(os.environ.get("DEMO_DESIGNS", SKETCH / "data" / "demo" / "designs.json.gz"))
 SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}  # eval.sh's
 EDITS_PER_HOUR = 30  # per visitor address, so one visitor cannot keep the GPU busy
