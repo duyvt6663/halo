@@ -15,9 +15,14 @@ import os
 os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
 import json  # noqa: E402
+import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import modal  # noqa: E402
+
+if modal.is_local():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # the checkout root; /root in the containers
+from competition.sketch.infra.modal_images import halo_vllm_image  # noqa: E402
 
 # Billing reminder: for the Halo competition, prefer the project's shared credits (crafter credits) or a Modal profile
 # funded by the Halo credits over the owner's personal workspace, which also pays for research-crafter.
@@ -35,19 +40,8 @@ MODEL = "Qwen/Qwen3-VL-4B-Instruct"
 ADAPTER_ROOT = Path("/mnt/halo/sketch-gate/qwen3vl-4b-lora")
 
 app = modal.App("halo-sketch-vlm-serve")
-# Halo's vLLM image sets PYTHONPATH=/opt/vllm_patches:/opt/nccl_compat, whose sitecustomize.py (Halo's vLLM patches)
-# shadows the hook Modal's 2025.06 runtime uses to put its own dependencies on the path, so the container died at
-# startup with "/pkg/modal/exception.py: No module named 'grpclib'" and crash-looped. Installing the client (same
-# version as the local one) into the image's site-packages lets the runtime resolve its deps and keeps Halo's patches.
-image = (
-    modal.Image.from_registry(
-        "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
-        setup_dockerfile_commands=['RUN ln -sf "$(command -v python3)" /usr/local/bin/python'],
-    )
-    .entrypoint([])
-    .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
-    .env({"HF_HOME": "/mnt/halo/hf"})
-)
+# Halo's vLLM image needs Modal's client installed and python on the path to start: infra/modal_images.py.
+image = halo_vllm_image().env({"HF_HOME": "/mnt/halo/hf"})
 # A startup failure must not loop on a GPU: one container, no retries.
 ONCE = {"max_containers": 1, "retries": 0}
 volume = modal.Volume.from_name("halo-sketch-gate", create_if_missing=True, version=2)

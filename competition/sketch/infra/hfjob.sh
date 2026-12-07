@@ -8,7 +8,9 @@
 #   model); SEED (eval, default 0);
 #   COUNT (eval, default 200 test requests); EPISODES (eval) another test file, e.g. competition/sketch/data/eval-v3.jsonl
 #   ADAPTERS (general) several adapters served at once as "name=dir name=dir …" in place of sketch-adapter=$ADAPTER, and
-#   GENERAL_MODELS the served names to score (default: the base model and sketch-adapter), e.g. for adapter-strength sweeps
+#   GENERAL_MODELS the served names to score (default: the base model and sketch-adapter), e.g. for adapter-strength sweeps;
+#   with ADAPTERS set, ADAPTER is not needed
+# On Lush, launch stages with infra/lush.sh (image, size, allowed hosts and the bucket bootstrap per stage).
 # The checkout is /mnt/halo/code.tar.gz (git archive of halo-private work), unpacked to /work: one file reads fast
 # through the bucket mount, where copying the 3,300-file tree took 11 minutes.
 set -euo pipefail
@@ -26,7 +28,18 @@ export PYTHONPATH="$WORK" HF_HOME=/tmp/hf PYTORCH_CUDA_ALLOC_CONF=expandable_seg
 log() { echo "[hfjob $STAGE $RUN] $*"; }
 
 latest_adapter() {
-  ls -d "$OUT"/*/checkpoint-* 2>/dev/null | awk -F'checkpoint-' '{print $NF" "$0}' | sort -n | tail -1 | cut -d' ' -f2
+  local found
+  found=$(ls -d "$OUT"/*/checkpoint-* 2>/dev/null | awk -F'checkpoint-' '{print $NF" "$0}' | sort -n | tail -1 | cut -d' ' -f2) || true
+  # Say why the stage stops: under set -e an empty answer used to end the job with no message.
+  [ -n "$found" ] || { log "no checkpoint under $OUT: set ADAPTER (a checkpoint directory, or base for eval)" >&2; return 1; }
+  echo "$found"
+}
+# A host the stage reads beyond pypi and Hugging Face. Lush sandboxes reach only the hosts the launch allows, and on
+# 7 December 2026 a general run loaded for minutes, then died on a connection reset from raw.githubusercontent.com
+# (IFEval's checker). Fail in seconds and name the host; infra/lush.sh adds it for this stage.
+need_host() {
+  python3 -c "import socket, sys; socket.create_connection((sys.argv[1], 443), timeout=10).close()" "$1" 2>/dev/null \
+    || { log "cannot reach $1: on Lush, launch with --allow $1 (infra/lush.sh does it for STAGE=$STAGE)"; exit 5; }
 }
 
 case "$STAGE" in
@@ -73,7 +86,9 @@ case "$STAGE" in
     done
     ;;
   general)
-    ADAPTER="${ADAPTER:-$(latest_adapter)}"
+    # ADAPTERS names every adapter it serves, so ADAPTER (by default $RUN's latest checkpoint) is read only without it.
+    [ -n "${ADAPTERS:-}" ] || ADAPTER="${ADAPTER:-$(latest_adapter)}"
+    need_host raw.githubusercontent.com
     # IFEval's checker is Google's (google-research/instruction_following_eval); nltk 3.9 dropped the pickled punkt it reads.
     python3 -m pip install -q pyarrow langdetect absl-py immutabledict "nltk<3.9"
     mkdir -p /tmp/ifeval/instruction_following_eval && touch /tmp/ifeval/instruction_following_eval/__init__.py

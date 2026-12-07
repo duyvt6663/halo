@@ -5,7 +5,7 @@
 # (crafter secrets add HUGGINGFACE_ACCESS_TOKEN; an obello-duy token with read and write on the bucket):
 #   crafter lush run --account 9 --size gpu.h200x4 --image halo-hopper --deadline 2h --secret HUGGINGFACE_ACCESS_TOKEN \
 #     --allow pypi --allow huggingface.co --allow '*.huggingface.co' --allow '*.hf.co' --allow '*.xethub.hf.co' --yes \
-#     -- bash -c 'curl …/lushjob.sh | …'   (see below: the command fetches this script from the bucket first)
+#     -- bash -c '…'   (infra/lush.sh builds this command: it fetches the code archive and runs the copy of this script in it)
 # Settings as for hfjob.sh (STAGE, RUN, RECIPE, NPROC, ACC, SCRIPT, BASE, ADAPTER, …), plus FETCH: bucket paths the stage
 # reads, a trailing / for a folder (e.g. "models/svg-v1-merged/ data/svgrl/round1/groups.jsonl"); CODE: the bucket's
 # checkout archive to run (default code.tar.gz).
@@ -22,7 +22,8 @@ export BUCKET="$M" WORK="${WORK:-$( [ "$M" = /mnt/halo ] && echo /work || echo "
 [ -x /tmp/hfcli/bin/hf ] || { python3 -m venv /tmp/hfcli && /tmp/hfcli/bin/pip install -q huggingface_hub; }
 HF=/tmp/hfcli/bin/hf
 mkdir -p "$M/runs/$RUN"
-$HF buckets cp "$B/${CODE:-code.tar.gz}" "$M/code.tar.gz"
+# CODE_TGZ: the archive lush.sh's bootstrap already fetched (it took this script from it).
+if [ -f "${CODE_TGZ:-}" ]; then cp "$CODE_TGZ" "$M/code.tar.gz"; else $HF buckets cp "$B/${CODE:-code.tar.gz}" "$M/code.tar.gz"; fi
 mkdir -p "$M/code" && tar -xzf "$M/code.tar.gz" -C "$M/code" competition/sketch/infra/hfjob.sh competition/sketch/infra/hopper-1.3.0.env
 # Lush's agent runner (--out) drops the image's own environment; put the hopper image's back (CUDA, Triton, NCCL).
 if [ -z "${CUDA_HOME:-}" ] && [ -f /usr/local/cuda/include/cuda.h ]; then

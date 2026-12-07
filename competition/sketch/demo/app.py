@@ -18,6 +18,7 @@ import base64
 import gzip
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -26,6 +27,9 @@ import modal
 HERE = Path(__file__).resolve().parent
 SKETCH = HERE.parent
 ROOT = SKETCH.parent.parent
+if modal.is_local():
+    sys.path.insert(0, str(ROOT))  # in the containers /root holds competition/sketch/infra
+from competition.sketch.infra.modal_images import halo_vllm_image  # noqa: E402, I001
 MODEL = "meta-models/Muse-Glimmer-30B"
 REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 ADAPTER = "obello-duy/halo-sketch-muse-glimmer-30b-lora"
@@ -39,14 +43,7 @@ cache = modal.Volume.from_name("halo-sketch-demo-cache", create_if_missing=True)
 hf_secret = modal.Secret.from_name("halo-sketch-hf")
 
 vllm_image = (
-    modal.Image.from_registry(
-        "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
-        # The image has python3 only, and its pip constraint file (PIP_CONSTRAINT) keeps Modal's own client
-        # dependencies (grpclib) from installing, so the container could not start.
-        setup_dockerfile_commands=["RUN ln -sf \"$(command -v python3)\" /usr/local/bin/python", "ENV PIP_CONSTRAINT="],
-    )
-    .entrypoint([])
-    .run_commands("python -m pip install --no-cache-dir modal==1.7.0")  # Modal's client dependencies (grpclib, …)
+    halo_vllm_image()  # infra/modal_images.py: why Halo's vLLM image needs changes to start under Modal
     .env({"HF_HOME": "/cache/hf"})
     .add_local_file(ROOT / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja", "/demo/chat.jinja")
 )
