@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mark it up: a 30B model that carries out pen marks on a poster</title>
+<style>
+  :root { --ink: #16181d; --muted: #5d6470; --line: #e3e6eb; --bg: #f7f8fa; --accent: #e0262f; --ok: #13914a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg); }
+  header { padding: 28px 32px 8px; max-width: 1280px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--muted); max-width: 900px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 16px 32px 40px; }
+  .strip { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 12px; }
+  .strip img { height: 92px; border-radius: 6px; border: 2px solid transparent; cursor: pointer; background: #fff; flex: none; }
+  .strip img.on { border-color: var(--ink); }
+  .stage { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
+  @media (max-width: 900px) { .stage { grid-template-columns: 1fr; } header, main { padding-left: 16px; padding-right: 16px; } }
+  .panel { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; }
+  .canvas-wrap { position: relative; width: 100%; touch-action: none; user-select: none; }
+  .canvas-wrap img, .canvas-wrap canvas { display: block; width: 100%; height: auto; border-radius: 6px; }
+  .canvas-wrap canvas { position: absolute; inset: 0; height: 100%; cursor: crosshair; }
+  .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  #pens { display: inline-flex; gap: 6px; margin-right: 6px; }
+  .pen { display: inline-block; width: 26px; height: 26px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 0 0 1px var(--line); cursor: pointer; }
+  .pen.on { box-shadow: 0 0 0 2px var(--ink); }
+  button { font: inherit; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button.primary { background: var(--ink); color: #fff; border-color: var(--ink); padding: 8px 18px; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .spacer { flex: 1; }
+  .result img { width: 100%; border-radius: 6px; display: block; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .tabs button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .status { color: var(--muted); font-size: 14px; min-height: 22px; margin-top: 8px; }
+  .edits { margin: 10px 0 0; padding-left: 18px; }
+  .edits li { margin: 2px 0; }
+  .meta { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  details { margin-top: 8px; font-size: 13px; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); padding: 8px; border-radius: 6px; max-height: 280px; overflow: auto; }
+  .legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 18px; font-size: 13px; color: var(--muted); margin: 12px 0 0; }
+  .legend b { color: var(--ink); font-weight: 600; }
+  .empty { color: var(--muted); padding: 60px 10px; text-align: center; border: 1px dashed var(--line); border-radius: 6px; }
+  footer { max-width: 1280px; margin: 0 auto; padding: 0 32px 40px; color: var(--muted); font-size: 13px; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mark it up</h1>
+  <p>Draw on a poster the way you would mark up a print-out for a designer. Muse Glimmer 30B, fine-tuned with Halo,
+  reads your marks, looks up the poster's layers and applies the edits. Every poster here is a real layered design
+  (Crello) that the model never trained on.</p>
+</header>
+<main>
+  <div class="strip" id="strip"></div>
+  <div class="stage">
+    <section class="panel">
+      <h2>Your marks</h2>
+      <div class="canvas-wrap" id="wrap"><img id="poster" alt="poster"><canvas id="ink"></canvas></div>
+      <div class="tools">
+        <span id="pens"></span>
+        <button id="undo" title="Undo the last stroke">Undo</button>
+        <button id="clear">Clear</button>
+        <span class="spacer"></span>
+        <button class="primary" id="go">Apply my marks</button>
+      </div>
+      <div class="status" id="status"></div>
+      <div class="legend">
+        <div><b>Move</b>: an arrow from the thing to where it goes</div>
+        <div><b>Remove</b>: a cross, a scribble or "delete"</div>
+        <div><b>Resize</b>: a box or corner marks, or "150%" by a circle</div>
+        <div><b>Swap</b>: a two-headed arrow, or "swap"</div>
+        <div><b>Words</b>: strike words and write new ones; a caret inserts</div>
+        <div><b>Style</b>: "bold", "italic", "caps", or a wavy underline</div>
+        <div><b>Colour</b>: write a colour name, or scribble a swatch and arrow it</div>
+        <div><b>Add text</b>: write the words where they should go, in quotes</div>
+      </div>
+    </section>
+    <section class="panel result">
+      <h2>The model's edit</h2>
+      <div class="tabs" id="tabs" hidden>
+        <button data-v="after" class="on">After</button><button data-v="marked">What the model saw</button><button data-v="before">Before</button>
+      </div>
+      <div id="out"><div class="empty">Pick a poster, draw some marks, then press <b>Apply my marks</b>.</div></div>
+      <ol class="edits" id="edits"></ol>
+      <div class="meta" id="meta"></div>
+      <details id="raw" hidden><summary>Tool calls and reasoning</summary><pre id="rawtext"></pre></details>
+    </section>
+  </div>
+</main>
+<footer>Model: Muse Glimmer 30B with a LoRA adapter trained with Halo for the Halo Competition (ft-meta). The first
+request after a quiet spell starts a GPU and loads the model, which takes a few minutes; after that an edit takes a few seconds.
+Code: <a href="https://github.com/duyvt6663/halo">github.com/duyvt6663/halo</a> (competition/sketch).</footer>
+<script>
+const PENS = ["#e0262f", "#1d5bd8", "#111111", "#13914a", "#c2187a", "#f08a00", "#fdd835"];
+const $ = (id) => document.getElementById(id);
+let designs = [], current = null, strokes = [], live = null, pen = PENS[0], last = null, warmed = false;
+
+function setStatus(text) { $("status").textContent = text; }
+
+async function load() {
+  designs = await (await fetch("api/designs")).json();
+  for (const d of designs) {
+    const img = new Image(); img.src = "api/design/" + d.id + ".jpg"; img.alt = d.title || d.id; img.loading = "lazy";
+    img.onclick = () => pick(d, img); $("strip").appendChild(img);
+  }
+  pick(designs[0], $("strip").firstChild);
+  for (const c of PENS) {
+    const b = document.createElement("span"); b.className = "pen" + (c === pen ? " on" : ""); b.style.background = c;
+    b.onclick = () => { pen = c; document.querySelectorAll(".pen").forEach(p => p.classList.toggle("on", p === b)); };
+    $("pens").appendChild(b);
+  }
+}
+
+function pick(d, thumb) {
+  current = d; strokes = [];
+  document.querySelectorAll(".strip img").forEach(i => i.classList.toggle("on", i === thumb));
+  $("poster").onload = resize; $("poster").src = "api/design/" + d.id + ".jpg";
+  redraw();
+}
+
+function shownWidth() { return $("poster").getBoundingClientRect().width; }
+function penWidth() { const r = $("poster").getBoundingClientRect(); return Math.max(2.5, Math.max(r.width, r.height) * 0.009); }
+
+function resize() {
+  const r = $("poster").getBoundingClientRect(), c = $("ink"), k = window.devicePixelRatio || 1;
+  c.width = Math.round(r.width * k); c.height = Math.round(r.height * k); redraw();
+}
+
+function redraw() {
+  const c = $("ink"), g = c.getContext("2d"), k = c.width / (shownWidth() || 1);
+  g.clearRect(0, 0, c.width, c.height); g.lineCap = "round"; g.lineJoin = "round";
+  for (const s of strokes.concat(live ? [live] : [])) {
+    g.strokeStyle = s.pen; g.fillStyle = s.pen; g.lineWidth = s.width * k;
+    const p = s.points;
+    if (p.length === 1) { g.beginPath(); g.arc(p[0][0] * k, p[0][1] * k, s.width * k / 2, 0, 7); g.fill(); continue; }
+    g.beginPath(); g.moveTo(p[0][0] * k, p[0][1] * k);
+    for (let i = 1; i < p.length; i++) g.lineTo(p[i][0] * k, p[i][1] * k);
+    g.stroke();
+  }
+}
+
+function point(e) {
+  const r = $("ink").getBoundingClientRect();
+  return [Math.round((e.clientX - r.left) * 10) / 10, Math.round((e.clientY - r.top) * 10) / 10,
+          Math.round(performance.now() - live.t0), e.pressure || 0.5];
+}
+
+$("ink").addEventListener("pointerdown", (e) => {
+  e.preventDefault(); $("ink").setPointerCapture(e.pointerId);
+  live = { pen, width: penWidth(), points: [], t0: performance.now() }; live.points.push(point(e)); redraw();
+  if (!warmed) { warmed = true; fetch("api/warm", { method: "POST" }); }
+});
+$("ink").addEventListener("pointermove", (e) => { if (live) { live.points.push(point(e)); redraw(); } });
+const end = () => { if (live) { delete live.t0; strokes.push(live); live = null; redraw(); } };
+$("ink").addEventListener("pointerup", end); $("ink").addEventListener("pointercancel", end);
+window.addEventListener("resize", resize);
+$("undo").onclick = () => { strokes.pop(); redraw(); };
+$("clear").onclick = () => { strokes = []; redraw(); };
+
+const WORDS = {
+  move: (o, L) => `Move ${L(o.id)} ${Math.abs(o.dx)} px ${o.dx >= 0 ? "right" : "left"}, ${Math.abs(o.dy)} px ${o.dy >= 0 ? "down" : "up"}`,
+  resize: (o, L) => `Resize ${L(o.id)} to ${o.percent}%`,
+  remove: (o, L) => `Remove ${L(o.id)}`,
+  swap: (o, L) => `Swap ${L(o.id)} with ${L(o.with)}`,
+  text: (o, L) => `Change the words of ${L(o.id)} to "${o.text}"`,
+  add_text: (o) => `Add the text "${o.text}" at (${o.x}, ${o.y})`,
+  color: (o, L) => `Recolour ${L(o.id)} to ${o.color}`,
+  style: (o, L) => `Restyle ${L(o.id)}: ${["bold", "italic", "align", "case"].filter(k => k in o).map(k => k + " " + o[k]).join(", ")}`,
+};
+
+function show(view) {
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.v === view));
+  const src = view === "before" ? "api/design/" + last.design + ".jpg" : last[view];
+  $("out").innerHTML = ""; const img = new Image(); img.src = src; img.alt = view; $("out").appendChild(img);
+}
+document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => show(b.dataset.v));
+
+$("go").onclick = async () => {
+  if (!strokes.length) { setStatus("Draw at least one mark first."); return; }
+  $("go").disabled = true; const t0 = Date.now();
+  const tick = setInterval(() => {
+    const s = Math.round((Date.now() - t0) / 1000);
+    setStatus(s < 25 ? `The model is reading your marks… ${s} s`
+                     : `Starting the GPU and loading the model (only after a quiet spell; up to about 5 minutes)… ${s} s`);
+  }, 500);
+  try {
+    const r = await fetch("api/edit", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ design: current.id, strokes, shown_width: shownWidth() }) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    last = { ...data, design: current.id };
+    $("tabs").hidden = false; show("after");
+    const L = (id) => (data.labels[id] || id);
+    $("edits").innerHTML = "";
+    for (const o of data.ops) { const li = document.createElement("li"); li.textContent = (WORDS[o.op] || ((x) => JSON.stringify(x)))(o, L); $("edits").appendChild(li); }
+    if (!data.ops.length) $("edits").innerHTML = "<li>No edit applied" + (data.reply ? ": " + data.reply.replace(/</g, "&lt;") : "") + "</li>";
+    $("meta").textContent = `${data.seconds} s · ${data.calls} tool calls · ${data.completion_tokens} generated tokens` + (data.errors ? ` · ${data.errors} refused call(s)` : "");
+    $("raw").hidden = false;
+    $("rawtext").textContent = JSON.stringify({ ops: data.ops, reply: data.reply, reasoning: data.reasoning }, null, 2);
+    setStatus("");
+  } catch (err) {
+    setStatus("Something went wrong: " + err.message);
+  } finally { clearInterval(tick); $("go").disabled = false; }
+};
+load();
+</script>
+</body>
+</html>
