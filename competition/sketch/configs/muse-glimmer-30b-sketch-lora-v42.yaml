@@ -31,7 +31,7 @@ chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
 force_chat_template: true
 assistant_message_template: <|start|>assistant
 train_on_completions_only: true
-max_length: 5632  # v4 rows ran to 4,336 tokens; prompt 6 and v6 plans add about 10% (longest row 10,884 characters against v4's 9,906)
+max_length: 7168  # 5632 stopped the first launch on a 5,917-token row (images expand at collation); v4 rows ran to 4,336
 packing: false
 padding_free: false
 remove_unused_columns: false
