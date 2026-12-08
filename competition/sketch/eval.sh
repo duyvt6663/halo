@@ -11,6 +11,8 @@
 # competition/sketch/get_data.sh when missing; competition/sketch/data/eval.jsonl is v1 to v3's test under API 1),
 # --count (default 200), --out (default outputs/sketch-eval), --prompt (API 2 system prompt version, 4 or 6; default:
 # each episode's own, else 4: eval-v6.jsonl built with --prompt 6 carries 6). The last line printed is the result as JSON.
+# MAX_TOKENS (default 2048, the test's budget per reply) and MAX_MODEL_LEN (default 8192) in the environment change the
+# budget for diagnostics only, e.g. a base model that runs out of tokens while reasoning; scores use the defaults.
 set -euo pipefail
 
 MODEL="meta-models/Muse-Glimmer-30B"
@@ -54,7 +56,7 @@ if [ -n "$ADAPTER" ]; then
 fi
 NAME="$( [ ${#LORA[@]} -gt 0 ] && echo adapter || echo base )-seed$SEED"
 
-vllm serve "$MODEL" --revision "$REVISION" --max-model-len 8192 --max-num-seqs 32 \
+vllm serve "$MODEL" --revision "$REVISION" --max-model-len "${MAX_MODEL_LEN:-8192}" --max-num-seqs 32 \
   --limit-mm-per-prompt '{"image": 1, "video": 0}' \
   --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja \
   --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer \
@@ -70,5 +72,5 @@ done
 healthy || { echo "vLLM not healthy after 20 minutes" >&2; exit 1; }
 
 python3 -m competition.sketch score-endpoint --episodes "$EPISODES" --base-url "http://127.0.0.1:$PORT/v1" \
-  --model "$SERVED" --count "$COUNT" --seed "$SEED" --temperature 0.7 --top-p 0.8 --max-tokens 2048 \
+  --model "$SERVED" --count "$COUNT" --seed "$SEED" --temperature 0.7 --top-p 0.8 --max-tokens "${MAX_TOKENS:-2048}" \
   --concurrency 32 ${PROMPT:+--prompt "$PROMPT"} --out "$OUT/$NAME.jsonl" | tee "$OUT/$NAME.summary.json"
