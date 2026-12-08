@@ -93,8 +93,9 @@ waited=0
 while true; do
   status=0
   out=$("${cmd[@]}" 2>&1) || status=$?
-  if [ "$status" -eq 0 ] && grep -q '✓ Sandbox' <<< "$out"; then
-    grep '✓ Sandbox' <<< "$out"
+  # A scratch run prints "✓ Sandbox <id> is running"; a job run (a halo image on a Hugging Face share) "✓ Job sandbox …".
+  if [ "$status" -eq 0 ] && grep -qE '✓ (Job s|S)andbox [0-9a-f-]+ is running' <<< "$out"; then
+    grep -E '✓ (Job s|S)andbox' <<< "$out"
     echo "lush.sh: $STAGE $(printf '%s ' "${stage_env[@]}")-> outputs at $BUCKET/runs/<RUN>; crafter lush logs <id>"
     exit 0
   fi
