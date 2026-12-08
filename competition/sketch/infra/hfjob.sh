@@ -7,7 +7,7 @@
 #   ADAPTER (eval, general) adapter directory, default: the latest checkpoint of $RUN (eval: "base" scores the base
 #   model); SEED (eval, default 0);
 #   COUNT (eval, default 200 test requests); EPISODES (eval) another test file, e.g. competition/sketch/data/eval-v3.jsonl;
-#   PROMPT (eval) API 2 system prompt version, 4 or 6 (default: each episode's own, else 4)
+#   PROMPT (eval, fresh) API 2 system prompt version, 4 or 6 (default: each episode's own, else 4)
 #   ADAPTERS (general) several adapters served at once as "name=dir name=dir …" in place of sketch-adapter=$ADAPTER, and
 #   GENERAL_MODELS the served names to score (default: the base model and sketch-adapter), e.g. for adapter-strength sweeps;
 #   with ADAPTERS set, ADAPTER is not needed
@@ -83,7 +83,7 @@ case "$STAGE" in
     for who in base "$ADAPTER"; do
       [ "$who" = base ] && LORA_ARGS=() || LORA_ARGS=(--adapter "$who")
       bash competition/sketch/eval.sh "${LORA_ARGS[@]}" --seed 0 --out "$OUT/eval" \
-        --episodes "$OUT/fresh/fresh-v4-seed${SEED:-7}.jsonl" | tee -a "$OUT/fresh.log"
+        --episodes "$OUT/fresh/fresh-v4-seed${SEED:-7}.jsonl" ${PROMPT:+--prompt "$PROMPT"} | tee -a "$OUT/fresh.log"
     done
     ;;
   general)
