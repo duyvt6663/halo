@@ -204,7 +204,7 @@ def _draw(scene: dict, ops: list[dict], rng: Random, version: int = 1):
             marks.append({})
         else:
             other = get_layer(scene, op["with"])
-            strokes.swap(pen, _center(layer), _center(other), color, width, rng)
+            strokes.swap(pen, _center(layer), _center(other), color, width, rng, (_box(layer), _box(other)))
             notes.append(f"two-headed arrow between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
             marks.append({"ends": (_center(layer), _center(other))})
     image = compose(scene).convert("RGBA")
@@ -505,7 +505,7 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
             first, second = _center(layer), _center(other)
             shape = rng.choices(("two-headed arrow", "two arrows", "circles and note"), weights=(5, 2.5, 2.5))[0]
             if shape == "two-headed arrow":
-                strokes.swap(pen, first, second, color, width, rng)
+                strokes.swap(pen, first, second, color, width, rng, (_box(layer), _box(other)))
                 marks.append({"shape": shape, "ends": (first, second)})
             elif shape == "two arrows":
                 bend = rng.uniform(0.2, 0.4)

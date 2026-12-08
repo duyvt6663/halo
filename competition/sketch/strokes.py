@@ -131,11 +131,28 @@ def cross(draw, rect, color, width, rng: Random) -> None:
         _stroke(draw, _wobble(_line(a, b), rng, width * 0.5), color, width, rng)
 
 
-def swap(draw, first, second, color, width, rng: Random) -> None:
-    """A two-headed arc between two layer centers, ending short of each."""
-    shorten = 0.18
-    a = (first[0] + (second[0] - first[0]) * shorten, first[1] + (second[1] - first[1]) * shorten)
-    b = (second[0] + (first[0] - second[0]) * shorten, second[1] + (first[1] - second[1]) * shorten)
+def swap_ends(first, second, boxes=None, shorten: float = 0.18):
+    """Where a swap arrow's two heads go: from each layer's center toward the other's, short of the center by
+    shorten (0.18) of the distance between the centers, but never past 0.6 of the way to the edge of the layer's own
+    box. Without that bound (before 9 December 2026) the heads of a swap between two small layers far apart landed
+    off both layers, often on others: 22 of eval-v1-api2's 31 swaps had a head off its layer."""
+    dx, dy = second[0] - first[0], second[1] - first[1]
+    cuts = [shorten, shorten]
+    if boxes is not None:
+        for i, (x0, y0, x1, y1) in enumerate(boxes):
+            # the fraction of (dx, dy) at which the ray from this layer's center leaves its box
+            exit_x = (x1 - x0) / 2 / abs(dx) if dx else math.inf
+            exit_y = (y1 - y0) / 2 / abs(dy) if dy else math.inf
+            cuts[i] = min(shorten, 0.6 * min(exit_x, exit_y))
+    a = (first[0] + dx * cuts[0], first[1] + dy * cuts[0])
+    b = (second[0] - dx * cuts[1], second[1] - dy * cuts[1])
+    return a, b
+
+
+def swap(draw, first, second, color, width, rng: Random, boxes=None) -> None:
+    """A two-headed arc between two layer centers, its heads short of each center but on its layer (swap_ends;
+    boxes are the two layers' boxes, first's then second's)."""
+    a, b = swap_ends(first, second, boxes)
     path = _wobble(_curve(a, b, rng.choice((-1, 1)) * rng.uniform(0.2, 0.35)), rng, width * 0.6)
     path[0], path[-1] = a, b
     _stroke(draw, path, color, width, rng)

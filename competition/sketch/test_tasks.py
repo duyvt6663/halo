@@ -728,3 +728,17 @@ def test_v42_mix_splits_sketch_rows_by_share_and_takes_v5_focus_rows(monkeypatch
     assert all(r.startswith("v5-s43-") for r in focus)
     assert all(build_data._focus(r) for r in rows if json.loads(r)["id"].startswith("v5"))
     assert {(v, s, p) for v, s, _, p in built} == {(4, 42, 6), (5, 43, 6)}
+
+
+def test_swap_heads_stay_on_their_layers():
+    """A swap between two small layers far apart: the heads stay inside each layer's box (before 9 December 2026 they
+    stopped 18% of the way along, off both layers; eval-v1-api2's striped corners 700 px apart)."""
+    from competition.sketch.strokes import swap_ends
+
+    boxes = ((40, 0, 150, 100), (270, 640, 390, 740))
+    first, second = (95, 50), (330, 690)
+    a, b = swap_ends(first, second, boxes)
+    for (x, y), (x0, y0, x1, y1) in zip((a, b), boxes, strict=True):
+        assert x0 <= x <= x1 and y0 <= y <= y1
+    # large layers close together keep the old 18%
+    assert swap_ends((0, 0), (100, 0), ((-200, -50, 200, 50), (-100, -50, 300, 50))) == ((18.0, 0.0), (82.0, 0.0))
