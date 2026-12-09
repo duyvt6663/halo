@@ -17,7 +17,7 @@ from huggingface_hub import hf_hub_download
 
 names = ["v43/eval-300.jsonl", "v4/eval-v4.jsonl", "v4/eval-v1-api2.jsonl", "eval.jsonl"]
 if sys.argv[2] != "--eval":
-    names += ["v42/train-v42-mix.jsonl", "v42/wordboxes.json", "v41/train-v41-mix.jsonl", "v41/replay-v41.jsonl", "v41/train-muse-v5-focus.jsonl", "v41/wordboxes.json",
+    names += ["v43/wordboxes.json", "v42/train-v42-mix.jsonl", "v42/wordboxes.json", "v41/train-v41-mix.jsonl", "v41/replay-v41.jsonl", "v41/train-muse-v5-focus.jsonl", "v41/wordboxes.json",
               "v4/train-v4-mix.jsonl", "v4/wordboxes.json", "train-v2-mix.jsonl", "train-muse.jsonl"]
 for name in names:
     hf_hub_download(sys.argv[1], name, repo_type="dataset", local_dir="competition/sketch/data")
