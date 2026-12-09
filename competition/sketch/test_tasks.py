@@ -789,3 +789,27 @@ def test_clean_build_is_deterministic_and_draws_per_generator():
     assert [e and e["edits"] for e in first] == [e and e["edits"] for e in again]
     plain = [build_episode(design, index, 42, version=3) for index in range(5)]
     assert [e and e["edits"] for e in first] != [e and e["edits"] for e in plain]
+
+
+def test_human_page_names_a_recoloured_graphic_and_shows_its_colour():
+    """human-marks-4 p4-08: "Recolour graphic to #a52a2a" named no graphic and the after picture showed no change."""
+    from . import human, markup, showcase  # noqa: PLC0415
+
+    def layer(i, kind, x, y, w, h, **more):
+        return {"id": i, "kind": kind, "label": kind, "x": x, "y": y, "width": w, "height": h, "opacity": 1.0,
+                "editable": True, "image": _png((70, 185, 233, 255)), **more}  # fmt: skip
+
+    scene = {"id": "d", "width": 400, "height": 300, "layers": [
+        layer("L1", "graphic", 200, 150, 150, 100, colors=["#46b9e9"]),
+        layer("L2", "graphic", 20, 150, 120, 120, colors=["#46b9e9"]),
+        layer("L3", "text", 30, 180, 100, 30, text="Free Exam", color="#ffffff", label='text "Free Exam"'),
+        layer("L4", "text", 210, 20, 150, 40, text="Jarrell", color="#144b7d", label='text "Jarrell"'),
+    ]}  # fmt: skip
+    edits = [{"op": "color", "id": "L2", "color": "#a52a2a"}, {"op": "color", "id": "L1", "color": "#ec407a"}]
+    lines = human.changes(scene, edits)
+    assert lines[0] == '- Recolour the blue square graphic behind "Free Exam" to brown (#a52a2a)'
+    assert lines[1] == '- Recolour the blue graphic at the bottom right, near "Jarrell" to #ec407a (a pink)'
+    assert human._color_words("#fb8c00") == "#fb8c00 (an orange)"
+    after = showcase.compose(showcase._shown(scene, markup.apply_ops(scene, edits)))
+    assert after.getpixel((25, 155))[:3] == (165, 42, 42)  # L2's own pixels, now brown
+    assert after.getpixel((345, 245))[:3] == (236, 64, 122)

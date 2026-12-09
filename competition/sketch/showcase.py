@@ -84,14 +84,32 @@ def _restyled(layer: dict) -> bytes:
     return buffer.getvalue()
 
 
+def _recoloured(layer: dict) -> bytes:
+    """A graphic's own picture filled with its new colour, keeping its shape (the alpha channel). A colour edit sets
+    every fill of the graphic to the one colour (markup.apply_ops), so a flat fill is that result. Only for pictures
+    people look at; the model never sees it."""
+    art = Image.open(io.BytesIO(layer["image"])).convert("RGBA")
+    flat = Image.new("RGBA", art.size, layer["colors"][0])
+    flat.putalpha(art.getchannel("A"))
+    buffer = io.BytesIO()
+    flat.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _shown(original: dict, scene: dict) -> dict:
-    """The scene with every text layer whose words, colour or style changed drawn again."""
+    """The scene with every text layer whose words, colour or style changed drawn again, and every graphic whose
+    colour changed filled with its new colour. Graphics are pasted from their own pictures, so without this a
+    recoloured graphic looked unchanged (human-marks-4 item p4-08, 9 December 2026)."""
     before = {layer["id"]: layer for layer in original["layers"]}
     scene = deepcopy(scene)
     for layer in scene["layers"]:
         old = before.get(layer["id"])
-        if layer.get("kind") == "text" and old and any(layer.get(k) != old.get(k) for k in STYLE_FIELDS):
+        if not old:
+            continue
+        if layer.get("kind") == "text" and any(layer.get(k) != old.get(k) for k in STYLE_FIELDS):
             layer["image"] = _restyled(layer)
+        elif layer.get("kind") != "text" and layer.get("colors") and layer.get("colors") != old.get("colors"):
+            layer["image"] = _recoloured(layer)
     return scene
 
 

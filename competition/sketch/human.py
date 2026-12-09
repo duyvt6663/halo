@@ -48,15 +48,82 @@ def _jpeg(image: Image.Image) -> tuple[bytes, float]:
     return buffer.getvalue(), scale
 
 
+def _color_name(color: str) -> str:
+    """A plain colour word by hue, lightness and saturation, e.g. "blue" for #46b9e9 and "pink" for #ec407a. The
+    nearest of markup.CSS_COLORS' 14 colours named that light blue "teal"."""
+    import colorsys  # noqa: PLC0415
+
+    r, g, b = (int(color.lstrip("#")[i : i + 2], 16) / 255 for i in (0, 2, 4))
+    hue, sat, val = colorsys.rgb_to_hsv(r, g, b)
+    if sat < 0.15 or val < 0.12:
+        return "black" if val < 0.2 else "white" if val > 0.9 else "gray"
+    degrees = hue * 360
+    hues = ((15, "red"), (45, "orange"), (70, "yellow"), (165, "green"), (190, "teal"), (255, "blue"), (290, "purple"),
+            (345, "pink"), (361, "red"))  # fmt: skip
+    name = next(word for limit, word in hues if degrees < limit)
+    if name in ("red", "orange") and val < 0.7:
+        return "brown"
+    return f"light {name}" if val > 0.85 and sat < 0.45 and name not in ("yellow", "pink") else name
+
+
+def _color_words(color: str | None) -> str:
+    """A hex colour with its name, "brown (#a52a2a)", or the nearest name, "#ec407a (a pink)", so a person who
+    reads no hex codes still knows the colour."""
+    from .markup import CSS_COLORS  # noqa: PLC0415
+
+    if not color:
+        return "a colour"
+    exact = next((name for name, value in CSS_COLORS.items() if value == color.lower()), None)
+    name = _color_name(color)
+    return f"{exact} ({color})" if exact else f"{color} ({'an' if name[0] in 'aeiou' else 'a'} {name})"
+
+
 def _label(scene: dict, layer_id: str | None) -> str:
-    layer = next((x for x in scene["layers"] if x["id"] == layer_id), None)
-    return layer["label"] if layer else "a layer"
+    """A text layer by its words; any other layer by its colour, its shape when square, and the text it lies behind
+    or nearest to, e.g. 'the blue square graphic behind "Free Exam and Consultation"'. Crello labels every graphic
+    just "graphic", which left people guessing which one an edit meant. A layer behind no text also gets its place on
+    the page: 'the red graphic at the right, near "FREE DELIVERY FOR ALL ORDERS"'."""
+    layers = scene["layers"]
+    index = next((i for i, x in enumerate(layers) if x["id"] == layer_id), None)
+    if index is None:
+        return "a layer"
+    layer = layers[index]
+    if layer["kind"] == "text":
+        return layer["label"]
+    colors = layer.get("colors") or []
+    square = 0.8 <= layer["width"] / max(1, layer["height"]) <= 1.25
+    words = " ".join(
+        w for w in ("the", _color_name(colors[0]) if colors else "", "square" if square else "", layer["kind"]) if w
+    )
+
+    def center(x: dict) -> tuple[float, float]:
+        return x["x"] + x["width"] / 2, x["y"] + x["height"] / 2
+
+    texts = [(i, x) for i, x in enumerate(layers) if x["kind"] == "text" and " ".join((x.get("text") or "").split())]
+    if not texts:
+        return words
+    inside = [(i, x) for i, x in texts if layer["x"] <= center(x)[0] <= layer["x"] + layer["width"]
+              and layer["y"] <= center(x)[1] <= layer["y"] + layer["height"]]  # fmt: skip
+    cx, cy = center(layer)
+    i, text = max(inside, key=lambda t: t[1]["width"] * t[1]["height"]) if inside else min(
+        texts, key=lambda t: (center(t[1])[0] - cx) ** 2 + (center(t[1])[1] - cy) ** 2)  # fmt: skip
+    quoted = '"' + " ".join(text["text"].split())[:32] + '"'
+    if inside:
+        return f"{words} {'behind' if index < i else 'over'} {quoted}"
+    column = ("left", "center", "right")[min(2, int(cx / scene["width"] * 3))]
+    row = ("top", "middle", "bottom")[min(2, int(cy / scene["height"] * 3))]
+    spot = "in the center" if (row, column) == ("middle", "center") else "at the " + (
+        column if row == "middle" else row if column == "center" else f"{row} {column}")  # fmt: skip
+    return f"{words} {spot}, near {quoted}"
 
 
 def _where(op: dict) -> str:
     """A move's direction and distance in words, e.g. "120 px right and 40 px up"."""
     dx, dy = op.get("dx", 0), op.get("dy", 0)
-    parts = [f"{abs(dx)} px {'right' if dx > 0 else 'left'}" if dx else "", f"{abs(dy)} px {'down' if dy > 0 else 'up'}" if dy else ""]
+    parts = [
+        f"{abs(dx)} px {'right' if dx > 0 else 'left'}" if dx else "",
+        f"{abs(dy)} px {'down' if dy > 0 else 'up'}" if dy else "",
+    ]
     return " and ".join(p for p in parts if p)
 
 
@@ -72,7 +139,7 @@ def changes(scene: dict, edits: list[dict]) -> list[str]:
         text = " / ".join(str(op.get("text", "")).split("\n"))[:120]
         words = KIND_WORDS[op["op"]].format(label=_label(scene, op.get("id")), other=_label(scene, op.get("with")),
                                             text=text, style=style, where=_where(op), percent=op.get("percent"),
-                                            color=op.get("color"))  # fmt: skip
+                                            color=_color_words(op.get("color")))  # fmt: skip
         lines.append(f"- {words[0].upper()}{words[1:]}")
     return lines
 
@@ -166,7 +233,9 @@ def episodes(args: argparse.Namespace) -> None:
 
     manifest = json.loads((args.request / "manifest.json").read_text(encoding="utf-8"))
     view = json.loads((args.request / "answers.json").read_text(encoding="utf-8"))
-    records = {json.loads(line)["id"]: json.loads(line) for line in args.episodes.open(encoding="utf-8") if line.strip()}
+    records = {
+        json.loads(line)["id"]: json.loads(line) for line in args.episodes.open(encoding="utf-8") if line.strip()
+    }
     drawn = [a for a in view.get("answers") or [] if a.get("strokes") and not a["stale"] and a["item_id"] in manifest]
     designs = _designs({manifest[a["item_id"]]["episode"].rsplit("-", 1)[0] for a in drawn})
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +250,9 @@ def episodes(args: argparse.Namespace) -> None:
                        "source": "human"}  # fmt: skip
             handle.write(json.dumps(episode) + "\n")
             made += 1
-    sys.stdout.write(json.dumps({"episodes": made, "answers": len(view.get("answers") or []), "out": str(args.out)}) + "\n")
+    sys.stdout.write(
+        json.dumps({"episodes": made, "answers": len(view.get("answers") or []), "out": str(args.out)}) + "\n"
+    )
 
 
 def main() -> None:
