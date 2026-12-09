@@ -857,3 +857,19 @@ def test_judge_variants_cover_drop_layer_and_amount():
     assert ("amount", [{"op": "move", "id": "L1", "dx": 30, "dy": 60}, ops[1]]) in got
     assert ("amount", [ops[0], {"op": "resize", "id": "L2", "percent": 125}]) in got  # the opposite direction
     assert len({repr(candidate) for _, candidate in got}) == len(got)
+
+
+def test_added_text_takes_the_nearest_texts_style():
+    """human-marks-3 p3-19: "Only $19" was added in plain black beside white display type. An added text now takes the
+    nearest text's colour, weight, slant, capitals and line height; with no text on the design it stays plain black."""
+    from . import markup  # noqa: PLC0415
+
+    design = _design()
+    design["layers"][1].update(text="VIDEO", color="#fff8e7", bold=True, italic=False, caps=True, lines=1)
+    design["layers"][2].update(text="far away", color="#123456", bold=False, italic=True, caps=False, lines=2)
+    added = markup.apply_ops(design, [{"op": "add_text", "text": "Only $19", "x": 150, "y": 160}])["layers"][-1]
+    assert (added["color"], added["bold"], added["italic"], added["caps"]) == ("#fff8e7", True, False, True)
+    assert added["height"] == 70  # L2's one line of 70 px
+    bare = {**design, "layers": [layer for layer in design["layers"] if layer["kind"] != "text"]}
+    plain = markup.apply_ops(bare, [{"op": "add_text", "text": "hi", "x": 100, "y": 700}])["layers"][-1]
+    assert (plain["color"], plain["bold"], plain["height"]) == ("#000000", False, round(0.045 * 768))

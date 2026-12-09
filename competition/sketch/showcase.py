@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import markup
 from .crello import compose
+from .markup import FONTS, _font  # noqa: F401 - FONTS re-exported for callers of showcase
 from .tasks import apply_ops, get_layer, grade
 
 FONT = "Geist, 'Helvetica Neue', Arial, sans-serif"
@@ -41,22 +42,6 @@ def _outline(image, layer: dict, color, label: str):
 
 
 STYLE_FIELDS = ("text", "color", "bold", "italic", "caps", "align")
-FONTS = {  # (bold, italic) -> TrueType names tried in order; Pillow's own font when none is installed
-    (False, False): ("DejaVuSans.ttf", "Arial.ttf", "Helvetica.ttc"),
-    (True, False): ("DejaVuSans-Bold.ttf", "Arial Bold.ttf", "Arial.ttf"),
-    (False, True): ("DejaVuSans-Oblique.ttf", "Arial Italic.ttf", "Arial.ttf"),
-    (True, True): ("DejaVuSans-BoldOblique.ttf", "Arial Bold Italic.ttf", "Arial.ttf"),
-}
-
-
-def _font(bold: bool, italic: bool, size: int):
-    for name in FONTS[bold, italic]:
-        for path in (name, f"/System/Library/Fonts/Supplemental/{name}", f"/usr/share/fonts/truetype/dejavu/{name}"):
-            try:
-                return ImageFont.truetype(path, size)
-            except OSError:
-                continue
-    return ImageFont.load_default(size=size)
 
 
 def _restyled(layer: dict) -> bytes:

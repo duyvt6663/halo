@@ -221,16 +221,59 @@ def inspect_scene(scene: dict) -> dict:
     return {"width": scene["width"], "height": scene["height"], "layers": layers}
 
 
-def _text_image(text: str, width: int, height: int, color: str) -> bytes:
-    image = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
+FONTS = {  # (bold, italic) -> TrueType names tried in order; Pillow's own font when none is installed
+    (False, False): ("DejaVuSans.ttf", "Arial.ttf", "Helvetica.ttc"),
+    (True, False): ("DejaVuSans-Bold.ttf", "Arial Bold.ttf", "Arial.ttf"),
+    (False, True): ("DejaVuSans-Oblique.ttf", "Arial Italic.ttf", "Arial.ttf"),
+    (True, True): ("DejaVuSans-BoldOblique.ttf", "Arial Bold Italic.ttf", "Arial.ttf"),
+}
+
+
+def _font(bold: bool, italic: bool, size: int):
+    """A stand-in typeface for drawing a text layer again: Crello's own fonts are not installed, so only weight and
+    slant follow the layer."""
+    for name in FONTS[bold, italic]:
+        for path in (name, f"/System/Library/Fonts/Supplemental/{name}", f"/usr/share/fonts/truetype/dejavu/{name}"):
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
     try:
-        font = ImageFont.load_default(size=max(8, int(height * 0.8)))
+        return ImageFont.load_default(size=size)
     except TypeError:  # Pillow before 10.1 (an evaluation image may have one): the fixed-size default font
-        font = ImageFont.load_default()
+        return ImageFont.load_default()
+
+
+def _text_image(text: str, width: int, height: int, color: str, bold: bool = False, italic: bool = False) -> bytes:
+    image = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
+    font = _font(bold, italic, max(8, int(height * 0.8)))
     ImageDraw.Draw(image).text((width / 2, height / 2), text, fill=color, font=font, anchor="mm")
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def _added_style(scene: dict, x: int, y: int) -> dict:
+    """The style a text added at (x, y) takes: the nearest text layer's colour, weight, slant, capitals and line
+    height (a designer adding a line matches what is beside it), the line height kept within 2.5% to 10% of the
+    canvas's long side. Black, plain and 4.5% when the design has no text. Style is never graded for add_text (only
+    the words and the spot), so this changes how an added text looks, not what passes."""
+    long_side = max(scene["width"], scene["height"])
+    texts = [layer for layer in scene["layers"] if layer["kind"] == "text" and (layer.get("text") or "").strip()]
+
+    def gap(layer: dict) -> float:
+        dx = max(layer["x"] - x, 0, x - layer["x"] - layer["width"])
+        dy = max(layer["y"] - y, 0, y - layer["y"] - layer["height"])
+        return math.hypot(dx, dy)
+
+    near = min(texts, key=gap, default=None)
+    if near is None:
+        return {"color": "#000000", "bold": False, "italic": False, "caps": False, "height": round(0.045 * long_side)}
+    line = near["height"] / max(1, near.get("lines") or 1)
+    return {
+        "color": near.get("color") or "#000000", "bold": bool(near.get("bold")), "italic": bool(near.get("italic")),
+        "caps": bool(near.get("caps")), "height": round(min(max(line, 0.025 * long_side), 0.1 * long_side)),
+    }  # fmt: skip
 
 
 def _label(text: str) -> str:
@@ -265,17 +308,19 @@ def apply_ops(scene: dict, ops: object) -> dict:
                     raise ValueError("use integers")
                 if not (0 <= op["x"] <= result["width"] and 0 <= op["y"] <= result["height"]):
                     raise ValueError("x and y must be on the canvas")
-                long_side = max(result["width"], result["height"])
-                height = round(0.045 * long_side)
+                style = _added_style(result, op["x"], op["y"])
+                height = style["height"]
                 width = round(min(len(op["text"]) * 0.55 * height + height, result["width"] * 0.9))
+                shown = op["text"].upper() if style["caps"] else op["text"]
                 taken = [int(layer["id"][1:]) for layer in result["layers"] if re.fullmatch(r"T[0-9]+", layer["id"])]
                 number_of = max(taken, default=0) + 1  # never reuse an ID, even after a lower one was removed
                 result["layers"].append({
                     "id": f"T{number_of}", "kind": "text", "label": _label(op["text"]),
                     "x": op["x"] - width // 2, "y": op["y"] - height // 2, "width": width, "height": height,
-                    "opacity": 1.0, "editable": True, "image": _text_image(op["text"], width, height, "#000000"),
-                    "text": op["text"], "color": "#000000", "bold": False, "italic": False, "align": "center",
-                    "caps": False, "lines": 1,
+                    "opacity": 1.0, "editable": True,
+                    "image": _text_image(shown, width, height, style["color"], style["bold"], style["italic"]),
+                    "text": op["text"], "color": style["color"], "bold": style["bold"], "italic": style["italic"],
+                    "align": "center", "caps": style["caps"], "lines": 1,
                 })  # fmt: skip
                 continue
             layer = get_layer(result, op["id"])
