@@ -3,10 +3,11 @@
 import base64
 import io
 import json
+import math
 from copy import deepcopy
 from html import escape
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from . import markup
 from .crello import compose
@@ -81,18 +82,86 @@ def _recoloured(layer: dict) -> bytes:
     return buffer.getvalue()
 
 
+SLANT = 0.21  # horizontal shift per pixel of height for italic: about 12 degrees, a common italic angle
+RESTYLE_KEEPS_FONT = ("color", "bold", "italic", "align")  # changes drawn on the layer's own picture
+
+
+def _bands(height: int, lines: int) -> list[tuple[int, int]]:
+    return [(round(height * i / lines), round(height * (i + 1) / lines)) for i in range(lines)]
+
+
+def _place(band: Image.Image, width: int, align: str | None, margin: int | None = None) -> Image.Image:
+    """band's ink set left, centred or right (None: centred where it was) on a clear row width wide, scaled down
+    when wider."""
+    box = band.getchannel("A").getbbox()
+    row = Image.new("RGBA", (width, band.height), (0, 0, 0, 0))
+    if box is None:
+        return row
+    ink = band.crop((box[0], 0, box[2], band.height))
+    if ink.width > width:
+        ink = ink.resize((width, band.height), Image.LANCZOS)
+    margin = max(0, min(box[0], band.width - box[2]) if margin is None else margin)
+    x = {"left": margin, "right": width - margin - ink.width}.get(align or "")
+    if x is None:
+        x = round((box[0] + box[2]) / 2 - ink.width / 2) if align is None else (width - ink.width) // 2
+    row.paste(ink, (max(0, min(width - ink.width, x)), 0), ink)
+    return row
+
+
+def _transformed(old: dict, layer: dict) -> bytes:
+    """A text layer's own picture with its new colour, weight, slant and alignment, so the design's typeface stays
+    (human-marks-4 p4-20: "London" in a script face came out in the stand-in sans). Italic shears each line about its
+    middle by SLANT, bold thickens the strokes and not bold thins them (a 3 px or wider max or min filter on the ink),
+    a colour fills the ink, and an alignment moves each line's ink to that side."""
+    art = Image.open(io.BytesIO(old["image"])).convert("RGBA")
+    width, height = art.size
+    bands = _bands(height, max(1, int(layer.get("lines") or 1)))
+    if bool(layer.get("italic")) != bool(old.get("italic")):
+        slant = SLANT if layer.get("italic") else -SLANT
+        out = Image.new("RGBA", art.size, (0, 0, 0, 0))
+        for y0, y1 in bands:
+            pad = math.ceil(abs(slant) * (y1 - y0) / 2)
+            wide = Image.new("RGBA", (width + 2 * pad, y1 - y0), (0, 0, 0, 0))
+            wide.paste(art.crop((0, y0, width, y1)), (pad, 0))
+            sheared = wide.transform(
+                wide.size, Image.AFFINE, (1, slant, -slant * (y1 - y0) / 2, 0, 1, 0), Image.BICUBIC
+            )
+            out.paste(_place(sheared, width, None), (0, y0))
+        art = out
+    if bool(layer.get("bold")) != bool(old.get("bold")) or layer.get("color") != old.get("color"):
+        alpha = art.getchannel("A")
+        if bool(layer.get("bold")) != bool(old.get("bold")):
+            size = max(3, 2 * round(height / len(bands) * 0.03) + 1)
+            alpha = alpha.filter(ImageFilter.MaxFilter(size) if layer.get("bold") else ImageFilter.MinFilter(size))
+        art = Image.new("RGBA", art.size, layer.get("color") or "#000000")
+        art.putalpha(alpha)
+    if layer.get("align") != old.get("align"):
+        out = Image.new("RGBA", art.size, (0, 0, 0, 0))
+        boxes = [art.crop((0, y0, width, y1)).getchannel("A").getbbox() for y0, y1 in bands]
+        margin = min((min(b[0], width - b[2]) for b in boxes if b), default=0)
+        for y0, y1 in bands:
+            out.paste(_place(art.crop((0, y0, width, y1)), width, layer.get("align"), margin), (0, y0))
+        art = out
+    buffer = io.BytesIO()
+    art.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _shown(original: dict, scene: dict) -> dict:
-    """The scene with every text layer whose words, colour or style changed drawn again, and every graphic whose
-    colour changed filled with its new colour. Graphics are pasted from their own pictures, so without this a
-    recoloured graphic looked unchanged (human-marks-4 item p4-08, 9 December 2026)."""
+    """The scene with every changed text layer drawn again and every graphic whose colour changed filled with its new
+    colour. A change of colour, weight, slant or alignment is made on the layer's own picture (_transformed), so the
+    typeface stays; new words or capitals need the text drawn again in a stand-in face (_restyled). Graphics are
+    pasted from their own pictures, so without this a recoloured graphic looked unchanged (human-marks-4 p4-08)."""
     before = {layer["id"]: layer for layer in original["layers"]}
     scene = deepcopy(scene)
     for layer in scene["layers"]:
         old = before.get(layer["id"])
         if not old:
             continue
-        if layer.get("kind") == "text" and any(layer.get(k) != old.get(k) for k in STYLE_FIELDS):
-            layer["image"] = _restyled(layer)
+        changed = {k for k in STYLE_FIELDS if layer.get(k) != old.get(k)}
+        if layer.get("kind") == "text" and changed:
+            keeps = changed <= set(RESTYLE_KEEPS_FONT) and layer.get("image") == old.get("image")
+            layer["image"] = _transformed(old, layer) if keeps else _restyled(layer)
         elif layer.get("kind") != "text" and layer.get("colors") and layer.get("colors") != old.get("colors"):
             layer["image"] = _recoloured(layer)
     return scene

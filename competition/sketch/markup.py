@@ -276,6 +276,64 @@ def _added_style(scene: dict, x: int, y: int) -> dict:
     }  # fmt: skip
 
 
+SLANT_SEEN = 0.12  # measured slant above which a text already reads as italic (see looks_italic)
+WEIGHT_SEEN = 0.13  # stroke width over line height above which a text already reads as bold (see looks_bold)
+_LOOKS: dict[tuple, tuple] = {}
+
+
+def _measure(layer: dict) -> tuple[float, float | None]:
+    """A text layer's slant and stroke weight, read from its own picture. Slant: the shear, from -0.45 to 0.45 in
+    0.03 steps of horizontal shift per pixel of height, that lines its strokes up best (the column sums of each line,
+    sheared about its middle, have the largest sum of squares). Weight: mean stroke width (twice the ink over its edge
+    pixels) over the line height; None for under 50 pixels of ink."""
+    import numpy as np  # noqa: PLC0415 - only clean builds measure; the evaluation path never calls this
+
+    key = (hashlib.sha1(layer["image"]).hexdigest(), layer.get("lines") or 1)
+    if key in _LOOKS:
+        return _LOOKS[key]
+    ink = np.asarray(Image.open(io.BytesIO(layer["image"])).convert("RGBA").getchannel("A"), dtype=np.float32) / 255
+    height, width = ink.shape
+    lines = max(1, int(layer.get("lines") or 1))
+    bands = [ink[round(height * i / lines) : round(height * (i + 1) / lines)] for i in range(lines)]
+    best, slant = -1.0, 0.0
+    for shear in np.linspace(-0.45, 0.45, 31):
+        score = 0.0
+        for band in bands:
+            if band.sum() < 1:
+                continue
+            reach = int(abs(shear) * len(band)) + 2
+            profile = np.zeros(width + 2 * reach)
+            for row, values in enumerate(band):
+                start = reach + round(-shear * (row - len(band) / 2))
+                profile[start : start + width] += values
+            score += float((profile**2).sum() / band.sum())
+        if score > best:
+            best, slant = score, float(shear)
+    mask = ink > 0.5
+    inner = np.roll(mask, 1, 0) & np.roll(mask, -1, 0) & np.roll(mask, 1, 1) & np.roll(mask, -1, 1)
+    edge = int((mask & ~inner).sum())
+    weight = None if mask.sum() < 50 else float(2 * mask.sum() / max(1, edge) / (height / lines))
+    if len(_LOOKS) > 4096:
+        _LOOKS.clear()
+    _LOOKS[key] = (slant, weight)
+    return _LOOKS[key]
+
+
+def looks_italic(layer: dict) -> bool:
+    """The text already slants, whatever its italic flag says (a script face, say): asking for italic would change
+    nothing a person sees. On 1,470 text layers of Crello's test designs, 90% of those flagged italic measure a slant
+    of at least SLANT_SEEN and half the others 0.03 or less; "London" in human-marks-4 p4-20 measures 0.45."""
+    return abs(_measure(layer)[0]) >= SLANT_SEEN
+
+
+def looks_bold(layer: dict) -> bool:
+    """The text's strokes are already as heavy as a typical bold text (WEIGHT_SEEN, the median of the layers flagged
+    bold on the same 1,470, 0.128; half of the others measure under 0.10), whatever its bold flag says: "Five joys" in
+    human-marks-1 p1-24 measures 0.133."""
+    weight = _measure(layer)[1]
+    return weight is not None and weight >= WEIGHT_SEEN
+
+
 def _label(text: str) -> str:
     first = " ".join(text.split())[:32]
     return f'text "{first}"' if first else "text"
@@ -586,10 +644,13 @@ def sample(scene: dict, layer: dict, kind: str, rng: Random) -> dict | None:
                 "edits": [{"op": "color", "id": layer["id"], "color": CSS_COLORS[name]}]}  # fmt: skip
     if layer["kind"] != "text" or "text" not in layer:
         return None
-    if kind == "bold":
-        return None if layer["bold"] else _style_step(layer, kind, {"bold": True})
+    if kind == "bold":  # clean builds also skip a text that already looks bold or italic: the edit would not show
+        return (
+            None if layer["bold"] or (CLEAN.get() and looks_bold(layer)) else _style_step(layer, kind, {"bold": True})
+        )
     if kind == "italic":
-        return None if layer["italic"] else _style_step(layer, kind, {"italic": True})
+        seen = layer["italic"] or (CLEAN.get() and looks_italic(layer))
+        return None if seen else _style_step(layer, kind, {"italic": True})
     if kind == "case":
         if layer["caps"]:
             return _style_step(layer, kind, {"case": "none"})

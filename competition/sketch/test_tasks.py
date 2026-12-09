@@ -873,3 +873,24 @@ def test_added_text_takes_the_nearest_texts_style():
     bare = {**design, "layers": [layer for layer in design["layers"] if layer["kind"] != "text"]}
     plain = markup.apply_ops(bare, [{"op": "add_text", "text": "hi", "x": 100, "y": 700}])["layers"][-1]
     assert (plain["color"], plain["bold"], plain["height"]) == ("#000000", False, round(0.045 * 768))
+
+
+def test_clean_build_asks_for_italic_or_bold_only_when_it_would_show():
+    """human-marks-4 p4-20 asked for italic on "London", set in a script face that already slants (its italic flag is
+    off), and p1-24 for bold on a heavy face. looks_italic and looks_bold read the text's own picture."""
+    from PIL import ImageDraw  # noqa: PLC0415
+
+    from . import markup  # noqa: PLC0415
+
+    def text_layer(slant: float, stroke: int) -> dict:
+        image = Image.new("RGBA", (240, 60), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        for x in range(20, 220, 24):  # vertical strokes, sheared by slant
+            draw.line([(x + slant * 25, 5), (x - slant * 25, 55)], fill=(0, 0, 0, 255), width=stroke)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return {"id": "L2", "kind": "text", "image": buffer.getvalue(), "lines": 1, "bold": False, "italic": False}
+
+    upright, slanted, heavy = text_layer(0.0, 3), text_layer(0.3, 3), text_layer(0.0, 12)
+    assert not markup.looks_italic(upright) and markup.looks_italic(slanted)
+    assert not markup.looks_bold(upright) and markup.looks_bold(heavy)

@@ -263,9 +263,9 @@ def _action(scene: dict, layer: dict, action: str, rng: Random, exact: bool, for
             return None
         letters = [c for c in layer["text"] if c.isalpha()]
         options = []
-        if not layer["bold"]:
+        if not layer["bold"] and not (CLEAN.get() and markup.looks_bold(layer)):  # clean: only a change that shows
             options.append(("bold", 3))
-        if not layer["italic"]:
+        if not layer["italic"] and not (CLEAN.get() and markup.looks_italic(layer)):
             options.append(("italic", 3))
         if layer["caps"]:
             options.append(("lower", 2))
