@@ -5,8 +5,11 @@ import json
 import math
 import unittest
 
+import pytest
 from PIL import Image
 
+from .scene import CLEAN, NoRoom, _box, _note_spot
+from .strokes import swap_ends
 from .tasks import apply_ops, build_episode, expand, get_layer, grade, inspect_scene, planned_policy, play
 
 
@@ -715,7 +718,7 @@ def test_v42_mix_splits_sketch_rows_by_share_and_takes_v5_focus_rows(monkeypatch
 
     built = []
 
-    def fake_build(per, seed, version, api, cache, prompt=None):
+    def fake_build(per, seed, version, api, cache, prompt=None, clean=False):
         built.append((version, seed, per, prompt))
         ops = ("move", "swap", "text", "color")
         return [row(version, seed, n, ops[n % 4]) for n in range(1000 * per)]
@@ -733,8 +736,6 @@ def test_v42_mix_splits_sketch_rows_by_share_and_takes_v5_focus_rows(monkeypatch
 def test_swap_heads_stay_on_their_layers():
     """A swap between two small layers far apart: the heads stay inside each layer's box (before 9 December 2026 they
     stopped 18% of the way along, off both layers; eval-v1-api2's striped corners 700 px apart)."""
-    from competition.sketch.strokes import swap_ends
-
     boxes = ((40, 0, 150, 100), (270, 640, 390, 740))
     first, second = (95, 50), (330, 690)
     a, b = swap_ends(first, second, boxes)
@@ -742,3 +743,49 @@ def test_swap_heads_stay_on_their_layers():
         assert x0 <= x <= x1 and y0 <= y <= y1
     # large layers close together keep the old 18%
     assert swap_ends((0, 0), (100, 0), ((-200, -50, 200, 50), (-100, -50, 300, 50))) == ((18.0, 0.0), (82.0, 0.0))
+
+
+def test_clean_build_skips_hidden_and_twin_layers():
+    """Clean builds (9 December 2026) never edit a layer that doesn't show (here L6, painted the background's colour)
+    or one under a stacked twin (here L2, with a copy on top); the old build does, and stays as it was."""
+    design = _design()
+    design["layers"][5] = {**design["layers"][5], "image": design["layers"][0]["image"]}
+    design["layers"].append({**design["layers"][1], "id": "L7", "editable": False})
+    touched = {False: set(), True: set()}
+    for clean in (False, True):
+        for index in range(40):
+            episode = build_episode(design, index, 42, version=3, clean=clean)
+            if episode is not None:
+                touched[clean] |= {edit.get(key) for edit in episode["edits"] for key in ("id", "with")} - {None}
+    assert {"L2", "L6"} <= touched[False]
+    assert not {"L2", "L6"} & touched[True]
+    assert touched[True]
+
+
+def test_clean_note_needs_a_clear_spot():
+    """A clean build's note never lands on another layer: on a canvas tiled with small graphics there is no spot, and
+    the request gives way to another (NoRoom); the old build writes it over them."""
+    tiles = [
+        {"id": f"T{i}", "kind": "graphic", "label": "graphic", "x": 96 * (i % 8), "y": 96 * (i // 8), "width": 90,
+         "height": 90, "opacity": 1.0, "editable": False, "image": _png((200, 0, 0, 255))}
+        for i in range(64)
+    ]  # fmt: skip
+    crowded = {"id": "tiled", "title": "test", "width": 768, "height": 768, "layers": tiles}
+    assert _note_spot(crowded, _box(tiles[27]), 120, 30, [])
+    token = CLEAN.set(True)
+    try:
+        with pytest.raises(NoRoom):
+            _note_spot(crowded, _box(tiles[27]), 120, 30, [])
+    finally:
+        CLEAN.reset(token)
+
+
+def test_clean_build_is_deterministic_and_draws_per_generator():
+    """The same seed gives the same clean request; generators 3 and 4's streams differ (v4.2's mix held 787 rows that
+    two generators drew alike)."""
+    design = _design()
+    first = [build_episode(design, index, 42, version=3, clean=True) for index in range(5)]
+    again = [build_episode(design, index, 42, version=3, clean=True) for index in range(5)]
+    assert [e and e["edits"] for e in first] == [e and e["edits"] for e in again]
+    plain = [build_episode(design, index, 42, version=3) for index in range(5)]
+    assert [e and e["edits"] for e in first] != [e and e["edits"] for e in plain]

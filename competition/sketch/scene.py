@@ -2,6 +2,7 @@
 inspect_scene, the grading tolerances, and where a handwritten note fits beside a mark. tasks.py (episodes) and
 markup.py (tool API 2) both build on it."""
 
+from contextvars import ContextVar
 from copy import deepcopy
 from random import Random
 
@@ -99,8 +100,51 @@ def _on_canvas(layer: dict, scene: dict, share: float = 0.9) -> bool:
     return inside >= share * layer["width"] * layer["height"]
 
 
+# Generator fixes of 9 December 2026 (E30's bug review), on for a build with clean=True (build_data --clean) and off for
+# every older file, so those still rebuild byte for byte: notes stay off graphics and photos as well as texts, swap and
+# move arrows end clear of other layers, invisible and stacked-twin layers are never edited, every pen stands out from
+# what lies under it, and each generator draws from its own random stream.
+CLEAN: ContextVar[bool] = ContextVar("clean", default=False)
+
+
+class NoRoom(ValueError):
+    """A clean build found no spot for a handwritten note clear of every other layer; the request is dropped."""
+
+
+def art_boxes(scene: dict, skip=()) -> list:
+    """Boxes of what a mark's head or note must stay off: every editable layer, every text, and every other layer but
+    backgrounds and big pictures (layers in skip left out)."""
+    return [_box(layer) for layer in art_layers(scene, skip)]
+
+
+def note_blocks(scene: dict, rect, about=None) -> list:
+    """Clean builds: the boxes a note beside rect must stay off: every art layer but those it is about (about, or
+    without it those inside rect and a text that holds rect, as a word's own text)."""
+    if about is not None:
+        return art_boxes(scene, about)
+    return [
+        _box(layer)
+        for layer in art_layers(scene)
+        if _share(_box(layer), rect) < 0.9 and not (layer["kind"] == "text" and _share(rect, _box(layer)) >= 0.5)
+    ]
+
+
+def art_layers(scene: dict, skip=()) -> list:
+    area = scene["width"] * scene["height"]
+    return [
+        layer
+        for layer in scene["layers"]
+        if layer["id"] not in skip
+        and (
+            layer["editable"]
+            or layer["kind"] == "text"
+            or (layer["kind"] != "background" and layer["width"] * layer["height"] < 0.3 * area)
+        )
+    ]
+
+
 def _note_spot(
-    scene: dict, rect, width: float, height: float, avoid: list, rng: Random | None = None
+    scene: dict, rect, width: float, height: float, avoid: list, rng: Random | None = None, about=None
 ) -> tuple[float, float]:
     """The top-left corner for a handwritten note beside rect (right, left, below or above), on the canvas and clear of
     the other gestures (and of text layers) when it can be."""
@@ -111,13 +155,31 @@ def _note_spot(
     if rng is not None:  # v4 writes notes on any side; v3 always tried the right first
         rng.shuffle(spots)
     text = [_box(layer) for layer in scene["layers"] if layer["kind"] == "text"]
-    for blocked in (avoid + text, avoid):
+    tiers = (avoid + text, avoid)
+    if CLEAN.get():  # also off graphics and photos, a little farther out when the near spots are taken
+        spots = spots + [
+            spot
+            for far in (3 * gap, 6 * gap)
+            for spot in ((x1 + far, (y0 + y1 - height) / 2), (x0 - far - width, (y0 + y1 - height) / 2),
+                         ((x0 + x1 - width) / 2, y1 + far), ((x0 + x1 - width) / 2, y0 - far - height))
+        ]  # fmt: skip
+        tiers = (avoid + note_blocks(scene, rect, about),)
+    for blocked in tiers:
         for x, y in spots:
             on_canvas = x >= 4 and y >= 4 and x + width <= scene["width"] - 4 and y + height <= scene["height"] - 4
             if on_canvas and not any(_crosses((x, y, x + width, y + height), other) for other in blocked):
                 return x, y
+    if CLEAN.get():
+        raise NoRoom("no spot for a note clear of the other layers")
     x, y = spots[0]
     return min(max(4, x), scene["width"] - width - 4), min(max(4, y), scene["height"] - height - 4)
+
+
+def _share(box, rect) -> float:
+    """The share of box that lies inside rect."""
+    ix = max(0, min(box[2], rect[2]) - max(box[0], rect[0]))
+    iy = max(0, min(box[3], rect[3]) - max(box[1], rect[1]))
+    return ix * iy / max(1, (box[2] - box[0]) * (box[3] - box[1]))
 
 
 def _crosses(a, b) -> bool:

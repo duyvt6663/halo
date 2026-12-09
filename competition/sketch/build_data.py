@@ -77,6 +77,7 @@ def _shard(
     api: int = 1,
     cache: str | None = None,
     prompt: int | None = None,
+    clean: bool = False,
 ) -> list[str]:
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
@@ -91,7 +92,7 @@ def _shard(
     lines = []
     for design in iter_designs(path, rich=api == 2):
         for index in range(per_design):
-            episode = build_episode(design, index, seed, version=version)
+            episode = build_episode(design, index, seed, version=version, clean=clean)
             if episode is not None:
                 episode["api"] = api
                 if prompt:
@@ -102,7 +103,9 @@ def _shard(
     return lines
 
 
-def _build(per_design: int, seed: int, version: int, api: int, cache: Path, prompt: int | None = None) -> list[str]:
+def _build(
+    per_design: int, seed: int, version: int, api: int, cache: Path, prompt: int | None = None, clean: bool = False
+) -> list[str]:
     with ProcessPoolExecutor(len(TRAIN_SHARDS)) as pool:
         n = len(TRAIN_SHARDS)
         parts = pool.map(
@@ -114,6 +117,7 @@ def _build(per_design: int, seed: int, version: int, api: int, cache: Path, prom
             [api] * n,
             [str(cache)] * n,
             [prompt] * n,
+            [clean] * n,
         )
         return [line for lines in parts for line in lines]
 
@@ -198,6 +202,7 @@ def _mix_v6(
     cache: Path,
     prompt: int | None = None,
     total: int | None = None,
+    clean: bool = False,
 ) -> tuple[list, dict]:
     """The v6 mix's sketch rows. With total, each generator gets round(total x its share) rows (v6's sampled down from
     lines); without, v6 keeps every row and the others are sized to it. Another generator's rows are built on the same
@@ -217,7 +222,7 @@ def _mix_v6(
         want = round(total * share / whole) if total else round(len(lines) * share / weights[6])
         per = max(1, math.ceil(per_design * want / len(lines))) * (4 if version in FOCUS_SEED else 1)
         while True:
-            other = _build(per, seed + FOCUS_SEED.get(version, 0), version, 2, cache, prompt)
+            other = _build(per, seed + FOCUS_SEED.get(version, 0), version, 2, cache, prompt, clean)
             if version in FOCUS_SEED:
                 other = [line for line in other if _focus(line)]
             if len(other) >= want or per >= 16:
@@ -282,6 +287,9 @@ def main() -> None:
                         help="API 2 system prompt version of every row built (the replay rows only if they carry the "
                              "sketch prompt) and of the test episodes: 4 (the default, markup.SYSTEM_PROMPT) or 6 "
                              "(markup.SYSTEM_PROMPT_V6, which reads each mark by its context)")  # fmt: skip
+    parser.add_argument("--clean", action="store_true",
+                        help="build with the generator fixes of 9 December 2026 (scene.CLEAN): every file named as "
+                             "without, but its rows and test episodes are new")  # fmt: skip
     parser.add_argument("--mix", default="6=0.6,4=0.4",
                         help="with --version 6: each generator's share of train-v6-mix.jsonl's sketch rows, e.g. "
                              "6=0.6,4=0.4 (the default) or 6=0.6,4=0.25,5=0.15")  # fmt: skip
@@ -314,19 +322,21 @@ def main() -> None:
     plain_path, muse_path = args.out / f"train{suffix}.jsonl", args.out / f"train-muse{suffix}.jsonl"
     written = []
     if not args.eval_only:
-        lines = _build(args.per_design, args.seed, args.version, api, cache, prompt)
+        lines = _build(args.per_design, args.seed, args.version, api, cache, prompt, args.clean)
         _publish(plain_path, lines)
         _publish(muse_path, (json.dumps(to_muse(json.loads(line))) + "\n" for line in lines))
         rows = len(lines)
         written += [plain_path, muse_path]
         if args.version == 4 and args.replay:
-            old = _build(1, args.seed, 2, 2, cache, prompt)  # generator v2's requests, played under API 2
+            old = _build(1, args.seed, 2, 2, cache, prompt, args.clean)  # generator v2's requests, played under API 2
             mix = _mix(lines + old, replay, args.seed, prompt)
             mix_path = args.out / "train-v4-mix.jsonl"
             _publish(mix_path, mix)
             written.append(mix_path)
         if args.version == 6:
-            sketch, mixed = _mix_v6(lines, weights, args.per_design, args.seed, cache, prompt, args.sketch_rows)
+            sketch, mixed = _mix_v6(
+                lines, weights, args.per_design, args.seed, cache, prompt, args.sketch_rows, args.clean
+            )
             mix = _mix(sketch, replay, args.seed, prompt)
             mix_path = args.mix_out or args.out / "train-v6-mix.jsonl"
             mix_path.parent.mkdir(parents=True, exist_ok=True)
@@ -357,7 +367,7 @@ def main() -> None:
             if design["id"] in used:
                 continue
             episode = build_episode(
-                design, 0, args.seed + 1000, version=args.eval_version, exact=args.eval_version == 6
+                design, 0, args.seed + 1000, version=args.eval_version, exact=args.eval_version == 6, clean=args.clean
             )
             if episode is None:
                 continue

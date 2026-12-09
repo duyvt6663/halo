@@ -6,12 +6,16 @@ import json
 import math
 from random import Random
 
+from PIL import ImageChops
+
 from . import grammar, markup, strokes
 from .crello import compose
 from .scene import (  # noqa: F401 - re-exported: callers import these from tasks
+    CLEAN,
     FIELDS,
     POSITION_TOLERANCE,
     SIZE_TOLERANCE,
+    NoRoom,
     _box,
     _center,
     _crosses,
@@ -20,6 +24,7 @@ from .scene import (  # noqa: F401 - re-exported: callers import these from task
     _overlap,
     _xy,
     apply_ops,
+    art_boxes,
     get_layer,
     inspect_scene,
 )
@@ -83,9 +88,73 @@ INSTRUCTIONS = (
 
 def _candidates(scene: dict) -> list[dict]:
     editable = [layer for layer in scene["layers"] if layer["editable"]]
-    return [
+    pool = [
         layer for layer in editable if all(_overlap(layer, other) <= 0.2 for other in editable if other is not layer)
     ]
+    return [layer for layer in pool if _clear_target(scene, layer)] if CLEAN.get() else pool
+
+
+_SEEN: dict[tuple, set] = {}
+
+
+def _visible(scene: dict) -> set:
+    """The editable layers that show in the composed design: removing one changes at least 2% of its box by more than
+    24 levels (an empty picture, a layer hidden under another or one the colour of what lies beneath does not)."""
+    key = (scene["id"], *((lay["id"], *_box(lay), hash(lay["image"])) for lay in scene["layers"]))
+    if key not in _SEEN:
+        if len(_SEEN) > 512:
+            _SEEN.clear()
+        full = compose(scene)
+        seen = set()
+        for layer in scene["layers"]:
+            if not layer["editable"]:
+                continue
+            x0, y0 = max(0, layer["x"]), max(0, layer["y"])
+            x1 = min(scene["width"], layer["x"] + layer["width"])
+            y1 = min(scene["height"], layer["y"] + layer["height"])
+            if x1 <= x0 or y1 <= y0:
+                continue
+            rest = compose({**scene, "layers": [other for other in scene["layers"] if other is not layer]})
+            diff = ImageChops.difference(full.crop((x0, y0, x1, y1)), rest.crop((x0, y0, x1, y1)))
+            changed = sum(diff.convert("L").point(lambda v: 255 if v > 24 else 0).histogram()[255:])
+            if changed >= 0.02 * layer["width"] * layer["height"]:
+                seen.add(layer["id"])
+        _SEEN[key] = seen
+    return _SEEN[key]
+
+
+def _iou(a: dict, b: dict) -> float:
+    ax0, ay0, ax1, ay1 = _box(a)
+    bx0, by0, bx1, by1 = _box(b)
+    inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
+    return inter / max(1, a["width"] * a["height"] + b["width"] * b["height"] - inter)
+
+
+def _clear_target(scene: dict, layer: dict) -> bool:
+    """A layer a clean build may edit: it shows, and no layer of its kind sits on it at nearly the same box (a twin
+    the eye can't tell from it, so the answer key could name either)."""
+    return layer["id"] in _visible(scene) and not any(
+        other is not layer and other["kind"] == layer["kind"] and _iou(layer, other) > 0.8 for other in scene["layers"]
+    )
+
+
+def _clear_tails(scene: dict, layer: dict, dx: float, dy: float) -> list:
+    """Clean builds: tails on a 5 by 5 grid over the middle 60% of layer whose arrow head (tail + (dx, dy)) lands on
+    the canvas and clear of every other layer, so the arrow can't be read as pointing at one."""
+    blocks = art_boxes(scene, (layer["id"],))
+    inside = grammar._inside  # noqa: SLF001
+    pad = 0.01 * max(scene["width"], scene["height"])
+    x0, y0, x1, y1 = _box(layer)
+    mx, my = (x1 - x0) * 0.2, (y1 - y0) * 0.2
+    tails = []
+    for i in range(5):
+        for j in range(5):
+            tail = (x0 + mx + (x1 - x0 - 2 * mx) * i / 4, y0 + my + (y1 - y0 - 2 * my) * j / 4)
+            head = (tail[0] + dx, tail[1] + dy)
+            on = 8 <= head[0] <= scene["width"] - 8 and 8 <= head[1] <= scene["height"] - 8
+            if on and not any(inside(head, box, pad) for box in blocks):
+                tails.append(tail)
+    return tails
 
 
 def _sample_op(scene: dict, layer: dict, kind: str, pool: list[dict], rng: Random) -> dict | None:
@@ -100,15 +169,18 @@ def _sample_op(scene: dict, layer: dict, kind: str, pool: list[dict], rng: Rando
                 "dx": round(length * math.cos(angle)),
                 "dy": round(length * math.sin(angle)),
             }
-            if _on_canvas(get_layer(apply_ops(scene, [op]), layer["id"]), scene):
+            if _on_canvas(get_layer(apply_ops(scene, [op]), layer["id"]), scene) and (
+                not CLEAN.get() or _clear_tails(scene, layer, op["dx"], op["dy"])
+            ):
                 return op
         return None
     if kind == "resize":
         for _ in range(20):
             percent = rng.choice((55, 60, 65, 70, 75, 80, 125, 130, 140, 150, 160, 170))
             op = {"op": "resize", "id": layer["id"], "percent": percent}
-            if _on_canvas(get_layer(apply_ops(scene, [op]), layer["id"]), scene):
-                return op
+            resized = get_layer(apply_ops(scene, [op]), layer["id"])
+            if _on_canvas(resized, scene) and (not CLEAN.get() or _on_canvas(resized, scene, 1.0)):
+                return op  # clean builds: the whole new box on the canvas, so a box or corner marks drawn at it show
         return None
     if kind == "remove":
         return (
@@ -405,17 +477,21 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
     restarted or traced twice. Arrows keep v1's meaning: the layer moves by head minus tail."""
     long_side = max(scene["width"], scene["height"])
     layer_img, pen = strokes.overlay((scene["width"], scene["height"]))
-    color, width = strokes.pen(rng, long_side)
+    pen_color, width = strokes.pen(rng, long_side)
     feet = [_footprint(scene, op) for op in ops]
     notes, marks = [], []
     inked = 0
-    backdrop = None
+    clean = CLEAN.get()
+    backdrop = compose(scene) if clean else None
     for number, op in enumerate(ops):
         if check_ink and number:
             inked = _inked(layer_img, inked)  # the previous gesture's ink
         avoid = feet[:number] + feet[number + 1 :]
         if rng.random() < 0.25:
-            color, width = strokes.pen(rng, long_side)
+            pen_color, width = strokes.pen(rng, long_side)
+        color = pen_color
+        if clean and op["op"] != "mark":  # grammar.draw picks its own; the others now stand out too
+            color = grammar.contrast_pen(backdrop, feet[number], color, rng)
         font = rng.choice(("futural", "scripts"))
         text_height = rng.uniform(0.035, 0.06) * long_side
         if op["op"] == "markup":
@@ -443,10 +519,15 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
                 angle = math.atan2(op["dy"], op["dx"])
                 tail = (cx + rx * math.cos(angle), cy + ry * math.sin(angle))
                 head = (tail[0] + op["dx"], tail[1] + op["dy"])
-                if not (0 <= head[0] <= scene["width"] and 0 <= head[1] <= scene["height"]):
+                pad = 0.01 * long_side
+                if not (0 <= head[0] <= scene["width"] and 0 <= head[1] <= scene["height"]) or (
+                    clean and any(grammar._inside(head, box, pad) for box in art_boxes(scene, (layer["id"],)))  # noqa: SLF001
+                ):
                     shape, tail = "arrow", None
                 else:
                     strokes.circle(pen, _box(layer), color, width, rng)
+            if tail is None and clean and (tails := _clear_tails(scene, layer, op["dx"], op["dy"])):
+                tail = rng.choice(tails)
             if tail is None:
                 mx, my = layer["width"] * 0.2, layer["height"] * 0.2
                 tail = (rng.uniform(layer["x"] + mx, layer["x"] + layer["width"] - mx),
@@ -523,6 +604,9 @@ def _draw_v3(scene: dict, ops: list[dict], rng: Random, check_ink: bool = False)
                 w = strokes.text_width("swap", text_height, font)
                 spot = (min(max(4, mid[0] - w / 2), scene["width"] - w - 4),
                         min(max(4, mid[1] - text_height * 1.6), scene["height"] - text_height - 4))  # fmt: skip
+                if clean:  # by the middle of the pair, off every other layer
+                    spot = _note_spot(scene, (mid[0] - 1, mid[1] - 1, mid[0] + 1, mid[1] + 1), w, text_height, avoid,
+                                      rng, (op["id"], op["with"]))  # fmt: skip
                 strokes.write(pen, "swap", spot, text_height, color, width, rng, font)
                 marks.append({"shape": shape, "note": "swap"})
             notes.append(f"{shape} between {layer['label']} ({op['id']}) and {other['label']} ({op['with']})")
@@ -561,19 +645,47 @@ def _footprint(scene: dict, op: dict) -> tuple[float, float, float, float]:
 
 
 def build_episode(
-    design: dict, index: int, seed: int, edits: int | None = None, version: int = 1, exact: bool = False
+    design: dict,
+    index: int,
+    seed: int,
+    edits: int | None = None,
+    version: int = 1,
+    exact: bool = False,
+    clean: bool = False,
+) -> dict | None:
+    """One request on one design (_episode); clean turns on the generator fixes of 9 December 2026 (scene.CLEAN)."""
+    token = CLEAN.set(clean)
+    try:
+        if not clean:
+            return _episode(design, index, seed, edits, version, exact, clean)
+        for retry in range(4):  # a request whose note finds no clear spot gives way to another on the same design
+            try:
+                return _episode(design, index, seed, edits, version, exact, clean, retry)
+            except NoRoom:
+                continue
+        return None
+    finally:
+        CLEAN.reset(token)
+
+
+def _episode(
+    design: dict, index: int, seed: int, edits: int | None, version: int, exact: bool, clean: bool, retry: int = 0
 ) -> dict | None:
     """One request on one design: 1 to 3 gestures (1 to 5 in generator v3) on distinct layers, an image, and the reference edits.
     exact (generator v6's test files) leaves out the marks that don't fix their edit: resizes with no size written."""
     gen = GENERATORS[version]
-    rng = Random(f"{seed}/{design['id']}/{index}")
+    # clean: each generator its own stream (v4.2's mix held 787 rows that generators 4 and 6 drew alike from one seed)
+    rng = Random(
+        f"{seed}/{design['id']}/{index}" + (f"/g{version}" if clean else "") + (f"/r{retry}" if retry else "")
+    )
     count = edits or rng.choices(range(1, len(gen["counts"]) + 1), weights=gen["counts"])[0]
     pool = _candidates(design)
     rng.shuffle(pool)
     if gen.get("markup_share"):  # text edits also reach texts that overlap other layers; only markup applies to them
         extra = [
             layer for layer in design["layers"] if layer["editable"] and layer["kind"] == "text" and layer not in pool
-        ]
+            and (not clean or _clear_target(design, layer))
+        ]  # fmt: skip
         rng.shuffle(extra)
         pool = pool + [{**layer, "_markup_only": True} for layer in extra]
     ops, used = [], set()

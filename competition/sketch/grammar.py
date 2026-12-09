@@ -43,7 +43,7 @@ from random import Random
 from PIL import ImageStat
 
 from . import markup, strokes
-from .scene import _box, _center, _crosses, _on_canvas, _xy, apply_ops, get_layer
+from .scene import CLEAN, _box, _center, _crosses, _on_canvas, _xy, apply_ops, art_boxes, get_layer
 
 ACTIONS = ("remove", "resize", "color", "style", "move", "swap")
 LINKS = ("to", "from", None)  # the sign at the arrow's tail, at its head, or beside the referent with no arrow
@@ -90,7 +90,9 @@ def _long(scene: dict) -> float:
 
 
 def _blocked(scene: dict) -> list:
-    """Boxes a sign must stay off: every editable layer and every text."""
+    """Boxes a sign must stay off: every editable layer and every text (clean builds: graphics and photos too)."""
+    if CLEAN.get():
+        return art_boxes(scene)
     return [_box(layer) for layer in scene["layers"] if layer["editable"] or layer["kind"] == "text"]
 
 
@@ -344,6 +346,12 @@ def _linked(scene: dict, layer: dict, action: str, rng: Random, avoid: list, exa
             if not link:
                 return step
             step["tail"], step["head"] = _arrow_ends(referent, spot, p, u, link, scene, rng)
+            if (
+                CLEAN.get()
+                and link == "to"
+                and any(_inside(step["head"], box) for box in art_boxes(scene, (layer["id"],)))
+            ):
+                continue  # the head would point at a layer on top of or beside this one
             if math.dist(step["tail"], step["head"]) >= MIN_ARROW * _long(scene):
                 return step  # long enough to read as an arrow, not a squiggle
     return None
@@ -450,6 +458,8 @@ def _move(scene: dict, layer: dict, rng: Random, avoid: list, force: dict) -> di
         if form == "target box":
             if _crosses(_pad(moved, 0.04 * long_side), box) or any(_crosses(moved, b) for b in avoid):
                 continue
+            if CLEAN.get() and any(_share(b, moved) >= 0.5 for b in others):
+                continue  # a target box around another layer reads as picking that layer
             pad = rng.uniform(0.004, 0.01) * long_side
             target = _pad(moved, pad)
             a, b = _center(layer), ((target[0] + target[2]) / 2, (target[1] + target[3]) / 2)
@@ -493,6 +503,13 @@ def _clear(scene: dict, step: dict, avoid: list) -> bool:
     return not any(_crosses(footprint(scene, step), other) for other in avoid)
 
 
+def _share(box, rect) -> float:
+    """The share of box that lies inside rect."""
+    ix = max(0, min(box[2], rect[2]) - max(box[0], rect[0]))
+    iy = max(0, min(box[3], rect[3]) - max(box[1], rect[1]))
+    return ix * iy / max(1, (box[2] - box[0]) * (box[3] - box[1]))
+
+
 def _pad(box, k: float):
     return box[0] - k, box[1] - k, box[2] + k, box[3] + k
 
@@ -525,6 +542,12 @@ def _swap(scene: dict, layer: dict, pool: list, rng: Random, avoid: list, force:
         end_a = _edge(a, refs[0]["shape"], u)
         end_b = _edge(b, refs[1]["shape"], (-u[0], -u[1]))
         end_a, end_b = (end_a[0] + u[0] * pw, end_a[1] + u[1] * pw), (end_b[0] - u[0] * pw, end_b[1] - u[1] * pw)
+        if CLEAN.get():
+            if form == "two-headed arrow":  # each tip on its own layer, not in the gap where a neighbour may sit
+                end_a, end_b = (end_a[0] - 2 * u[0] * pw, end_a[1] - 2 * u[1] * pw), (end_b[0] + 2 * u[0] * pw, end_b[1] + 2 * u[1] * pw)  # fmt: skip
+            third = art_boxes(scene, (layer["id"], other["id"]))
+            if any(_inside(end, box, pw) for end in (end_a, end_b) for box in third):
+                continue  # an end that touches a third layer reads as picking it
         if math.dist(end_a, end_b) < 0.08 * long_side or math.dist(a, end_b) < math.dist(a, end_a):
             continue
         step = {"op": "mark", "action": "swap", "id": layer["id"], "with": other["id"], "form": form,
@@ -539,7 +562,9 @@ def _swap(scene: dict, layer: dict, pool: list, rng: Random, avoid: list, force:
             off = height * 1.1 + pw
             c = (mid[0] - u[1] * side * off, mid[1] + u[0] * side * off)
             spot = (c[0] - w / 2, c[1] - height / 2, c[0] + w / 2, c[1] + height / 2)
-            if not _on(scene, spot):
+            if not _on(scene, spot) or (
+                CLEAN.get() and any(_crosses(spot, box) for box in art_boxes(scene, (layer["id"], other["id"])))
+            ):
                 if form == "circles and line":
                     continue
             else:

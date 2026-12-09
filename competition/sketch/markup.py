@@ -36,7 +36,18 @@ from PIL import Image, ImageDraw, ImageFont, ImageStat
 
 from . import strokes
 from .crello import _element, compose
-from .scene import POSITION_TOLERANCE, SIZE_TOLERANCE, _box, _center, _note_spot, _xy, get_layer
+from .scene import (
+    CLEAN,
+    POSITION_TOLERANCE,
+    SIZE_TOLERANCE,
+    _box,
+    _center,
+    _crosses,
+    _note_spot,
+    _xy,
+    get_layer,
+    note_blocks,
+)
 from .scene import apply_ops as apply_v1
 
 API = 2
@@ -664,12 +675,22 @@ def _note(pen, scene, near, text, style, rng, avoid, above=False):
     if above:
         x0, y0, x1, _ = near
         spot = ((x0 + x1 - w) / 2, y0 - height * 1.25)
-        if spot[1] < 4 or spot[0] < 4 or spot[0] + w > scene["width"] - 4:
+        if (
+            spot[1] < 4
+            or spot[0] < 4
+            or spot[0] + w > scene["width"] - 4
+            or (CLEAN.get() and _stray(scene, near, (spot[0], spot[1], spot[0] + w, spot[1] + height), avoid))
+        ):
             spot = _note_spot(scene, near, w, height, avoid, rng)
     else:
         spot = _note_spot(scene, near, w, height, avoid, rng)
     strokes.write(pen, text, spot, height, color, width, rng, font)
     return spot[0], spot[1], spot[0] + w, spot[1] + height
+
+
+def _stray(scene: dict, near, spot, avoid: list) -> bool:
+    """Clean builds: the note's spot crosses another gesture or a layer other than the one it is about."""
+    return any(_crosses(spot, box) for box in [*avoid, *note_blocks(scene, near)])
 
 
 def _free_below(scene: dict, layer_id: str, box, depth: float) -> bool:
