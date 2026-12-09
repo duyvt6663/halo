@@ -33,12 +33,12 @@ from competition.sketch.infra.modal_images import halo_vllm_image  # noqa: E402,
 MODEL = "meta-models/Muse-Glimmer-30B"
 REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 ADAPTER = "obello-duy/halo-sketch-muse-glimmer-30b-lora"
-ADAPTER_REVISION = "4fd2eaaa6c21e9fc86d79930185146424af7b3cd"  # the entry: v4.1 at 0.8 strength (lora_alpha 102, E29)
+ADAPTER_REVISION = "c2eac5e66ee373a07a0874de0c525cbd595e586d"  # the entry: v4.2 at 0.8 strength (lora_alpha 102, E30)
 DESIGNS = Path(os.environ.get("DEMO_DESIGNS", SKETCH / "data" / "demo" / "designs.json.gz"))
 SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}  # eval.sh's
 EDITS_PER_HOUR = 30  # per visitor address, so one visitor cannot keep the GPU busy
 SAMPLES = 4  # answers sampled per request at once (the owner's ask): a drawing that reads two ways shows both
-PROMPT = None  # API 2 system prompt version (markup.PROMPTS): None plays the entry's (4); a v4.2 adapter wants 6
+PROMPT = 6  # API 2 system prompt version (markup.PROMPTS): v4.2 was trained and is scored with 6
 
 app = modal.App("halo-sketch-demo")
 cache = modal.Volume.from_name("halo-sketch-demo-cache", create_if_missing=True)
