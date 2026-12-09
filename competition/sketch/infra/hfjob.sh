@@ -8,6 +8,8 @@
 #   model); SEED (eval, default 0);
 #   COUNT (eval, default 200 test requests); EPISODES (eval) another test file, e.g. competition/sketch/data/eval-v3.jsonl;
 #   PROMPT (eval, fresh) API 2 system prompt version, 4 or 6 (default: each episode's own, else 4)
+#   JUDGE (eval) a layer-pictures file (judge.py pixels): also pick among rendered readings of each answer;
+#   JUDGE_MARGIN the lead an option needs over the model's own answer (default 0)
 #   ADAPTERS (general) several adapters served at once as "name=dir name=dir …" in place of sketch-adapter=$ADAPTER, and
 #   GENERAL_MODELS the served names to score (default: the base model and sketch-adapter), e.g. for adapter-strength sweeps;
 #   with ADAPTERS set, ADAPTER is not needed
@@ -72,7 +74,7 @@ case "$STAGE" in
     # ADAPTER=base scores the prompted base model
     [ "$ADAPTER" = base ] && LORA_ARGS=() || LORA_ARGS=(--adapter "$ADAPTER")
     bash competition/sketch/eval.sh "${LORA_ARGS[@]}" --seed "${SEED:-0}" --count "${COUNT:-200}" --out "$OUT/eval" \
-      ${EPISODES:+--episodes "$EPISODES"} ${PROMPT:+--prompt "$PROMPT"} \
+      ${EPISODES:+--episodes "$EPISODES"} ${PROMPT:+--prompt "$PROMPT"} ${JUDGE:+--judge "$JUDGE"} \
       | tee "$OUT/eval-seed${SEED:-0}.log"
     ;;
   fresh)

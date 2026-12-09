@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import markup
 from .crello import iter_designs
 from .figures import gallery_svg, pick_gallery
 from .showcase import render_demo
@@ -139,6 +140,11 @@ def score_endpoint(args: argparse.Namespace) -> None:
 
     episodes = [json.loads(line) for line in args.episodes.open(encoding="utf-8")][: args.count]
     api_key = os.environ.get(args.api_key_env) if args.api_key_env else None
+    pixels = None
+    if args.judge:
+        from . import judge  # noqa: PLC0415 - only the judged evaluation renders options
+
+        pixels = judge.load_pixels(str(args.judge))
 
     def one(episode):
         policy = HTTPPolicy(
@@ -155,6 +161,19 @@ def score_endpoint(args: argparse.Namespace) -> None:
         try:
             played = play(episode, policy, prompt=args.prompt)
             outcome, error = grade(episode, played["scene"]), None
+            if pixels is not None and episode.get("api", 1) == 2:
+                ops = judge.ops_of(played["messages"])
+                picked = {"family": "none", "options": 0, "asked": 0}
+                if ops and played["scene"] is not None:
+                    try:
+                        picked = judge.choose(judge.with_pixels(episode, pixels), ops, args.base_url, args.model,
+                                              api_key, args.judge_margin)  # fmt: skip
+                        judged = grade(episode, markup.apply_ops(episode["scene"], picked["ops"]))
+                    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                        picked, judged = {"family": "error", "error": repr(exc)[:200]}, outcome
+                else:
+                    judged = outcome
+                outcome = {**judged, "own_success": outcome["success"], "judge": picked}
         except Exception as exc:  # noqa: BLE001 - a failed request scores as a failed episode
             played = {"calls": 0, "errors": 1, "messages": []}
             outcome = {"success": False, "edits": [False] * len(episode["edits"]), "unrelated_unchanged": False}
@@ -189,6 +208,17 @@ def score_endpoint(args: argparse.Namespace) -> None:
                 "episodes": len(rows),
                 "passed": sum(r["success"] for r in rows),
                 "pass_rate": round(sum(r["success"] for r in rows) / max(1, len(rows)), 4),
+                **(
+                    {
+                        "own_passed": sum(r.get("own_success", r["success"]) for r in rows),
+                        "judge_changed": sum(
+                            1 for r in rows if r.get("judge", {}).get("family") not in (None, "own", "none")
+                        ),
+                        "judge_errors": sum(1 for r in rows if r.get("judge", {}).get("family") == "error"),
+                    }
+                    if args.judge
+                    else {}
+                ),  # fmt: skip
                 "edit_accuracy": {op: round(sum(v) / len(v), 4) for op, v in by_op.items()},
                 "unrelated_unchanged": sum(r["unrelated_unchanged"] for r in rows),
                 "invalid_calls": sum(r["errors"] for r in rows),
@@ -238,6 +268,8 @@ def main() -> None:
     command.set_defaults(action=showcase)
     command = commands.add_parser("score-endpoint")
     command.add_argument("--episodes", type=Path, required=True, help="eval.jsonl from the prepare stage")
+    command.add_argument("--judge", type=Path, help="layer pictures (judge.py pixels): pick among rendered readings")
+    command.add_argument("--judge-margin", type=float, default=0.0, help="lead an option needs over the own answer")
     command.add_argument("--base-url", required=True, help="an OpenAI-compatible base URL ending in /v1")
     command.add_argument("--model", required=True)
     command.add_argument("--api-key-env", help="name of the environment variable holding the API key")

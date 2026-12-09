@@ -837,3 +837,23 @@ def test_answer_key_takes_an_edit_on_either_stacked_copy():
     assert not grade(episode, design)["success"]
     api2 = {**episode, "api": 2}
     assert grade(api2, on_twin)["success"] and not grade(api2, both)["success"]
+
+
+def test_judge_variants_cover_drop_layer_and_amount():
+    from .judge import variants  # noqa: PLC0415
+
+    scene = {"width": 400, "height": 300, "layers": [
+        {"id": f"L{k}", "kind": "text", "label": f"t{k}", "x": 40 + 90 * k, "y": 40, "width": 80, "height": 30,
+         "opacity": 1.0, "editable": True, "text": f"t{k}", "color": "#000000", "bold": False, "italic": False,
+         "align": "center", "caps": False, "lines": 1}
+        for k in range(4)
+    ]}  # fmt: skip
+    ops = [{"op": "move", "id": "L1", "dx": 40, "dy": 80}, {"op": "resize", "id": "L2", "percent": 80}]
+    got = variants(scene, ops)
+    families = [family for family, _ in got]
+    assert got[0] == ("own", ops)
+    assert families.count("drop") == 2
+    assert ("layer", [{"op": "move", "id": "L0", "dx": 40, "dy": 80}, ops[1]]) in got
+    assert ("amount", [{"op": "move", "id": "L1", "dx": 30, "dy": 60}, ops[1]]) in got
+    assert ("amount", [ops[0], {"op": "resize", "id": "L2", "percent": 125}]) in got  # the opposite direction
+    assert len({repr(candidate) for _, candidate in got}) == len(got)

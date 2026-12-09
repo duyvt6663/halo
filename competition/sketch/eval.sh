@@ -10,7 +10,9 @@
 # --episodes (default competition/sketch/data/v4/eval-v4.jsonl; files under competition/sketch/data are downloaded by
 # competition/sketch/get_data.sh when missing; competition/sketch/data/eval.jsonl is v1 to v3's test under API 1),
 # --count (default 200), --out (default outputs/sketch-eval), --prompt (API 2 system prompt version, 4 or 6; default:
-# each episode's own, else 4: eval-v6.jsonl built with --prompt 6 carries 6). The last line printed is the result as JSON.
+# each episode's own, else 4: eval-v6.jsonl built with --prompt 6 carries 6), --judge (a layer-pictures file from
+# python -m competition.sketch.judge pixels: after each request the model also picks among rendered readings of its
+# answer, judge.py; JUDGE_MARGIN in the environment is the lead an option needs over its own answer). The last line printed is the result as JSON.
 # MAX_TOKENS (default 2048, the test's budget per reply) and MAX_MODEL_LEN (default 8192) in the environment change the
 # budget for diagnostics only, e.g. a base model that runs out of tokens while reasoning; scores use the defaults.
 set -euo pipefail
@@ -23,6 +25,7 @@ EPISODES="competition/sketch/data/v4/eval-v4.jsonl"
 COUNT=200
 OUT="outputs/sketch-eval"
 PROMPT=""
+JUDGE=""
 PORT="${PORT:-8000}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -34,6 +37,7 @@ while [ $# -gt 0 ]; do
     --count) COUNT="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --prompt) PROMPT="$2"; shift 2 ;;
+    --judge) JUDGE="$2"; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -73,4 +77,4 @@ healthy || { echo "vLLM not healthy after 20 minutes" >&2; exit 1; }
 
 python3 -m competition.sketch score-endpoint --episodes "$EPISODES" --base-url "http://127.0.0.1:$PORT/v1" \
   --model "$SERVED" --count "$COUNT" --seed "$SEED" --temperature 0.7 --top-p 0.8 --max-tokens "${MAX_TOKENS:-2048}" \
-  --concurrency 32 ${PROMPT:+--prompt "$PROMPT"} --out "$OUT/$NAME.jsonl" | tee "$OUT/$NAME.summary.json"
+  --concurrency 32 ${PROMPT:+--prompt "$PROMPT"} ${JUDGE:+--judge "$JUDGE" --judge-margin "${JUDGE_MARGIN:-0}"} --out "$OUT/$NAME.jsonl" | tee "$OUT/$NAME.summary.json"

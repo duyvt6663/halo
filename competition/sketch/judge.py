@@ -1,0 +1,307 @@
+"""Pick-the-option judge: build alternative readings of a model's edits, render each, and let a model choose one.
+
+A request's answer (the ops of its apply_patches calls) is varied in the ways people's drawings were misread (E16,
+E30): an edit nobody asked for (drop one), the right edit on a neighbouring layer (same op, another layer), and an
+amount read too short or too long (scale a move, push a resize further or flip it). Each variant is rendered, and
+the judge sees the request and up to four rendered options in one picture and answers with a letter."""
+
+from copy import deepcopy
+from math import hypot
+
+from . import markup
+
+MOVE_SCALES = (0.75, 1.33)
+NEIGHBOURS = 2
+
+
+def ops_of(messages: list[dict]) -> list[dict]:
+    """The ops of every apply_patches call in a transcript, in order (later calls act on the earlier ones' draft)."""
+    import json  # noqa: PLC0415
+
+    ops = []
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            if call["function"]["name"] != "apply_patches":
+                continue
+            try:
+                ops += json.loads(call["function"]["arguments"]).get("ops", [])
+            except (ValueError, AttributeError):
+                continue
+    return ops
+
+
+def _centre(layer: dict) -> tuple[float, float]:
+    return layer["x"] + layer["width"] / 2, layer["y"] + layer["height"] / 2
+
+
+def _neighbours(scene: dict, layer_id: str, op: str, count: int) -> list[str]:
+    """The editable layers nearest to layer_id (by centre), of the same kind for text-only ops."""
+    layer = markup.get_layer(scene, layer_id)
+    if layer is None:
+        return []
+    text_only = op in ("text", "style") or (op == "color" and layer["kind"] == "text")
+    pool = [
+        other for other in scene["layers"]
+        if other["id"] != layer_id and other.get("editable") and (not text_only or other["kind"] == "text")
+    ]  # fmt: skip
+    cx, cy = _centre(layer)
+    pool.sort(key=lambda other: hypot(_centre(other)[0] - cx, _centre(other)[1] - cy))
+    return [other["id"] for other in pool[:count]]
+
+
+def variants(scene: dict, ops: list[dict]) -> list[tuple[str, list[dict]]]:
+    """(family, ops) readings around ops, the original first; only readings that apply, one per distinct result."""
+    out = [("own", ops)]
+    if len(ops) > 1:
+        out += [("drop", ops[:i] + ops[i + 1 :]) for i in range(len(ops))]
+    for i, op in enumerate(ops):
+        if "id" in op and op["op"] != "swap":
+            for other in _neighbours(scene, op["id"], op["op"], NEIGHBOURS):
+                out.append(("layer", [*ops[:i], {**op, "id": other}, *ops[i + 1 :]]))
+        if op["op"] == "move":
+            for scale in MOVE_SCALES:
+                moved = {**op, "dx": round(op["dx"] * scale), "dy": round(op["dy"] * scale)}
+                out.append(("amount", [*ops[:i], moved, *ops[i + 1 :]]))
+        if op["op"] == "resize" and isinstance(op.get("percent"), (int, float)) and op["percent"] > 0:
+            p = op["percent"]
+            for q in (round(100 + (p - 100) * 1.6), round(100 + (p - 100) * 0.6), round(10000 / p)):
+                if 10 <= q <= 400 and q != p:
+                    out.append(("amount", [*ops[:i], {**op, "percent": q}, *ops[i + 1 :]]))
+    seen, kept = set(), []
+    for family, candidate in out:
+        if not candidate:
+            continue
+        try:
+            result = markup.apply_ops(scene, deepcopy(candidate))
+        except ValueError:
+            continue
+        key = repr([{k: v for k, v in layer.items() if k != "image"} for layer in result["layers"]])
+        if key not in seen:
+            seen.add(key)
+            kept.append((family, candidate))
+    return kept
+
+
+# --- rendering the options -------------------------------------------------------------------------------------------
+
+LETTERS = "ABCD"
+QUESTION = (
+    "The top picture is a design with a person's pen marks asking for edits. Pictures A to {last} show the design "
+    "after different edits, with the same pen marks drawn faintly on top so you can compare. Which picture makes "
+    "exactly the edits the marks ask for, and nothing else? Answer with one letter."
+)
+
+
+def _ink(episode: dict):
+    """The request's pen marks: the pixels where its picture differs from the design composed without them."""
+    from PIL import Image, ImageChops, ImageFilter  # noqa: PLC0415
+
+    from .crello import compose  # noqa: PLC0415
+    from .tasks import image_data_url  # noqa: F401, PLC0415
+
+    request = _request_image(episode)
+    clean = compose(episode["scene"]).convert("RGB").resize(request.size)
+    diff = ImageChops.difference(request, clean).convert("L").point(lambda v: 255 if v > 48 else 0)
+    mask = diff.filter(ImageFilter.MaxFilter(3))
+    ink = Image.new("RGBA", request.size, (0, 0, 0, 0))
+    ink.paste(request, (0, 0), mask)
+    return ink
+
+
+def _request_image(episode: dict):
+    import base64  # noqa: PLC0415
+    import io  # noqa: PLC0415
+
+    from PIL import Image  # noqa: PLC0415
+
+    if episode.get("image") is not None:
+        return episode["image"].convert("RGB")
+    data = episode["image_url"].split(",", 1)[1]
+    return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+
+
+def render_option(episode: dict, ops: list[dict], ink=None):
+    """The design after ops, with the request's pen marks at 45% on top."""
+    from .crello import compose  # noqa: PLC0415
+    from .showcase import _shown  # noqa: PLC0415
+
+    after = markup.apply_ops(episode["scene"], deepcopy(ops))
+    image = compose(_shown(episode["scene"], after)).convert("RGBA")
+    ink = ink if ink is not None else _ink(episode)
+    faint = ink.copy()
+    faint.putalpha(ink.getchannel("A").point(lambda v: round(v * 0.45)))
+    image = image.resize(ink.size)
+    image.alpha_composite(faint)
+    return image.convert("RGB")
+
+
+def sheet(episode: dict, options: list, width: int = 1024):
+    """One picture: the request on top at full width, then the options two by two, each labelled with its letter."""
+    from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+
+    request = _request_image(episode)
+    top_h = round(request.height * width / request.width)
+    half = width // 2
+    cell_h = round(request.height * half / request.width)
+    rows = (len(options) + 1) // 2
+    pad = 34
+    canvas = Image.new("RGB", (width, top_h + pad + rows * (cell_h + pad)), "white")
+    canvas.paste(request.resize((width, top_h)), (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=28)
+    for k, option in enumerate(options):
+        x, y = (k % 2) * half, top_h + pad + (k // 2) * (cell_h + pad)
+        canvas.paste(option.resize((half - 4, cell_h)), (x + 2, y))
+        draw.rectangle((x + 2, y, x + 44, y + 40), fill="black")
+        draw.text((x + 12, y + 4), LETTERS[k], fill="white", font=font)
+    longest = max(canvas.size)
+    if longest > 1280:
+        canvas = canvas.resize((round(canvas.width * 1280 / longest), round(canvas.height * 1280 / longest)))
+    return canvas
+
+
+# --- asking the judge ------------------------------------------------------------------------------------------------
+
+
+def ask(base_url: str, model: str, picture, count: int, api_key: str | None = None) -> list[float]:
+    """The judge's probability for each of the first count letters, read from the first answer token."""
+    import json  # noqa: PLC0415
+    from math import exp  # noqa: PLC0415
+    from urllib.request import Request, urlopen  # noqa: PLC0415
+
+    from .tasks import image_data_url  # noqa: PLC0415
+
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": image_data_url(picture)}},
+                {"type": "text", "text": QUESTION.format(last=LETTERS[count - 1])},
+            ]},
+            {"role": "assistant", "content": "Answer:"},
+        ],
+        "add_generation_prompt": False,
+        "continue_final_message": True,
+        "max_tokens": 1,
+        "temperature": 0,
+        "logprobs": True,
+        "top_logprobs": 20,
+    }  # fmt: skip
+    headers = {"Content-Type": "application/json", "User-Agent": "halo-sketch-eval/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = Request(base_url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(), headers=headers)
+    with urlopen(request, timeout=300) as response:  # noqa: S310 - the endpoint the caller names
+        payload = json.loads(response.read())
+    top = payload["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+    mass = [0.0] * count
+    for entry in top:
+        token = entry["token"].strip()
+        if len(token) == 1 and token in LETTERS[:count]:
+            mass[LETTERS.index(token)] += exp(entry["logprob"])
+    total = sum(mass)
+    return [m / total for m in mass] if total > 0 else [1.0 / count] * count
+
+
+def choose(
+    episode: dict, ops: list[dict], base_url: str, model: str, api_key: str | None = None, margin: float = 0.0
+) -> dict:
+    """Pick among ops and its variants: groups of up to four (the model's own answer in the first), each group asked
+    twice (as listed and reversed, to cancel position bias), winners meet until one is left. An option replaces the
+    model's own answer only when the judge prefers it by more than margin."""
+    readings = variants(episode["scene"], ops)
+    if len(readings) == 1:
+        return {"ops": ops, "family": "own", "options": 1, "asked": 0}
+    ink = _ink(episode)
+    pictures = {}
+
+    def picture(k):
+        if k not in pictures:
+            pictures[k] = render_option(episode, readings[k][1], ink)
+        return pictures[k]
+
+    alive, asked, own_score = list(range(len(readings))), 0, None
+    while len(alive) > 1:
+        winners = []
+        for start in range(0, len(alive), 4):
+            group = alive[start : start + 4]
+            if len(group) == 1:
+                winners += group
+                continue
+            score = [0.0] * len(group)
+            for order in (list(range(len(group))), list(reversed(range(len(group))))):
+                probs = ask(base_url, model, sheet(episode, [picture(group[i]) for i in order]), len(group), api_key)
+                asked += 1
+                for position, i in enumerate(order):
+                    score[i] += probs[position] / 2
+            best = max(range(len(group)), key=lambda i: score[i])
+            if 0 in group:
+                own_score = score[group.index(0)]
+                if best != group.index(0) and score[best] - own_score <= margin:
+                    best = group.index(0)
+            winners.append(group[best])
+        alive = winners
+    family, chosen = readings[alive[0]]
+    return {"ops": chosen, "family": family, "options": len(readings), "asked": asked, "own_score": own_score}
+
+
+# --- layer pixels ----------------------------------------------------------------------------------------------------
+# Test episodes carry each layer's box, not its picture, so the options are drawn from a file of the test designs'
+# layer pictures (judge.py pixels), read with plain json and gzip: the vLLM evaluation image has no pyarrow.
+
+
+def design_id(episode_id: str) -> str:
+    return episode_id.split("-", 1)[0]
+
+
+def build_pixels(episode_paths: list[str], out: str) -> int:
+    import base64  # noqa: PLC0415
+    import gzip  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
+    from .crello import iter_designs  # noqa: PLC0415
+
+    wanted = set()
+    for path in episode_paths:
+        with open(path, encoding="utf-8") as handle:
+            wanted |= {design_id(json.loads(line)["id"]) for line in handle}
+    store = {}
+    for shard in range(4):
+        path = hf_hub_download("cyberagent/crello", f"data/test-{shard:05d}-of-00004.parquet", repo_type="dataset")
+        for design in iter_designs(path, rich=True):
+            if design["id"] in wanted and design["id"] not in store:
+                store[design["id"]] = {
+                    layer["id"]: base64.b64encode(layer["image"]).decode() for layer in design["layers"]
+                }
+    with gzip.open(out, "wt", encoding="utf-8") as handle:
+        json.dump(store, handle)
+    return len(store)
+
+
+def load_pixels(path: str) -> dict:
+    import gzip  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def with_pixels(episode: dict, store: dict) -> dict:
+    """The episode with each layer's picture from store; KeyError when the design or a layer is missing."""
+    import base64  # noqa: PLC0415
+
+    pictures = store[design_id(episode["id"])]
+    scene = deepcopy(episode["scene"])
+    for layer in scene["layers"]:
+        layer["image"] = base64.b64decode(pictures[layer["id"]])
+    return {**episode, "scene": scene}
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) < 4 or sys.argv[1] != "pixels":
+        sys.exit("usage: python -m competition.sketch.judge pixels <out.json.gz> <episodes.jsonl>...")
+    sys.stdout.write(f"{build_pixels(sys.argv[3:], sys.argv[2])} designs\n")
