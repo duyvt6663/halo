@@ -135,28 +135,34 @@ def render_option(episode: dict, ops: list[dict], ink=None):
     return image.convert("RGB")
 
 
-def sheet(episode: dict, options: list, width: int = 1024):
-    """One picture: the request on top at full width, then the options two by two, each labelled with its letter."""
+def sheet(episode: dict, options: list, longest: int = 1280):
+    """One picture: the request, then the options two by two at half its size, each labelled with its letter. A wide
+    request sits on top of the options and a tall one beside them, so the options stay as large as the picture allows."""
     from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
 
     request = _request_image(episode)
-    top_h = round(request.height * width / request.width)
-    half = width // 2
-    cell_h = round(request.height * half / request.width)
-    rows = (len(options) + 1) // 2
+    tall = request.height > request.width
+    scale = 1024 / (request.height if tall else request.width)
+    w, h = round(request.width * scale), round(request.height * scale)
+    cw, ch = w // 2, h // 2
     pad = 34
-    canvas = Image.new("RGB", (width, top_h + pad + rows * (cell_h + pad)), "white")
-    canvas.paste(request.resize((width, top_h)), (0, 0))
+    rows = (len(options) + 1) // 2
+    if tall:
+        size, origin = (w + pad + 2 * cw, max(h, rows * (ch + pad))), (w + pad, 0)
+    else:
+        size, origin = (max(w, 2 * cw), h + pad + rows * (ch + pad)), (0, h + pad)
+    canvas = Image.new("RGB", size, "white")
+    canvas.paste(request.resize((w, h)), (0, 0))
     draw = ImageDraw.Draw(canvas)
     font = ImageFont.load_default(size=28)
     for k, option in enumerate(options):
-        x, y = (k % 2) * half, top_h + pad + (k // 2) * (cell_h + pad)
-        canvas.paste(option.resize((half - 4, cell_h)), (x + 2, y))
+        x, y = origin[0] + (k % 2) * cw, origin[1] + (k // 2) * (ch + pad)
+        canvas.paste(option.resize((cw - 4, ch)), (x + 2, y))
         draw.rectangle((x + 2, y, x + 44, y + 40), fill="black")
         draw.text((x + 12, y + 4), LETTERS[k], fill="white", font=font)
-    longest = max(canvas.size)
-    if longest > 1280:
-        canvas = canvas.resize((round(canvas.width * 1280 / longest), round(canvas.height * 1280 / longest)))
+    big = max(canvas.size)
+    if big > longest:
+        canvas = canvas.resize((round(canvas.width * longest / big), round(canvas.height * longest / big)))
     return canvas
 
 
@@ -327,9 +333,130 @@ def with_pixels(episode: dict, store: dict) -> dict:
     return {**episode, "scene": scene}
 
 
+# --- training rows ---------------------------------------------------------------------------------------------------
+# Judge rows teach the picking step (E31: untrained, the adapter picks by letter position). Each row is a generator
+# request whose true edits are known: the true edits and 1 or 3 near misses made by variants (an edit dropped, the
+# same edit on a near layer, an amount off), rendered as the test-time sheet, the true one at a uniformly drawn letter.
+# A 2-option row trains P(true) against P(other), the Bradley-Terry / RankNet loss on the letters; a 4-option row a
+# softmax over four. The answer is "Answer: X", so the token after "Answer:" is the letter, as ask() reads it.
+
+NEAR_MISS_ORDER = ("amount", "layer", "drop")  # hardest first: the same edit a little off is the closest wrong answer
+
+
+def judge_row(episode: dict, rng) -> dict | None:
+    """A training row for episode (scene with layer pictures), or None when it has no near miss."""
+    import json  # noqa: PLC0415
+
+    from .tasks import image_data_url  # noqa: PLC0415
+
+    true = episode["edits"]
+    misses = variants(episode["scene"], true)[1:]
+    if not misses:
+        return None
+    count = 4 if rng.random() < 0.5 else 2
+    picked, pool = [], list(misses)
+    rng.shuffle(pool)
+    for family in NEAR_MISS_ORDER:  # one of each family first, hardest first, then any
+        for item in pool:
+            if item[0] == family and item not in picked and len(picked) < count - 1:
+                picked.append(item)
+                break
+    for item in pool:
+        if item not in picked and len(picked) < count - 1:
+            picked.append(item)
+    options = [ops for _, ops in picked]
+    rng.shuffle(options)
+    target = rng.randrange(len(options) + 1)
+    options.insert(target, true)
+    ink = _ink(episode)
+    image = sheet(episode, [render_option(episode, ops, ink) for ops in options])
+    messages = [
+        {"role": "user", "content": [
+            {"type": "image", "image": image_data_url(image)},
+            {"type": "text", "text": QUESTION.format(last=LETTERS[len(options) - 1])},
+        ]},
+        {"role": "assistant", "content": f"Answer: {LETTERS[target]}"},
+    ]  # fmt: skip
+    return {
+        "id": f"{episode['id']}-judge",
+        "messages": json.dumps(messages),
+        "tools": "[]",
+        "judge": {"options": len(options), "answer": LETTERS[target], "families": ["true"] + [f for f, _ in picked]},
+    }
+
+
+def _rows_shard(job: tuple) -> list[str]:
+    import json  # noqa: PLC0415
+    from random import Random  # noqa: PLC0415
+
+    from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
+    from .crello import iter_designs  # noqa: PLC0415
+    from .tasks import build_episode  # noqa: PLC0415
+
+    shard, per_shard, seed, cache = job
+    if cache:
+        from pathlib import Path  # noqa: PLC0415
+
+        markup.use_word_cache(Path(cache), Path(cache).with_name(f"wordboxes-judge-part-{shard}.json"))
+    path = hf_hub_download("cyberagent/crello", f"data/train-{shard:05d}-of-00031.parquet", repo_type="dataset")
+    rng, lines = Random(f"{seed}/judge/{shard}"), []
+    for index, design in enumerate(iter_designs(path, rich=True)):
+        if len(lines) >= per_shard:
+            break
+        version = 6 if rng.random() < 0.65 else 4
+        try:
+            episode = build_episode(design, index, seed, version=version, clean=True)
+        except ValueError:
+            continue
+        if episode is None:
+            continue
+        episode["api"] = 2
+        try:
+            row = judge_row(episode, rng)
+        except (ValueError, KeyError):
+            continue
+        if row is not None:
+            lines.append(json.dumps(row))
+    return lines
+
+
+def build_rows(out: str, count: int, shards: list[int], seed: int, cache: str | None = None) -> dict:
+    """count judge rows over shards (in parallel), written to out without the "judge" bookkeeping field; returns the
+    letter and option-count balance."""
+    import json  # noqa: PLC0415
+    from collections import Counter  # noqa: PLC0415
+    from multiprocessing import Pool  # noqa: PLC0415
+
+    per_shard = -(-count // len(shards))
+    with Pool(len(shards)) as pool:
+        lines = [
+            line for part in pool.map(_rows_shard, [(s, per_shard, seed, cache) for s in shards]) for line in part
+        ]
+    lines = lines[:count]
+    balance = Counter()
+    with open(out, "w", encoding="utf-8") as handle:
+        for line in lines:
+            row = json.loads(line)
+            meta = row.pop("judge")
+            balance[f"{meta['options']}:{meta['answer']}"] += 1
+            handle.write(json.dumps(row) + "\n")
+    return {"rows": len(lines), "balance": dict(sorted(balance.items()))}
+
+
 if __name__ == "__main__":
     import sys
 
-    if len(sys.argv) < 4 or sys.argv[1] != "pixels":
-        sys.exit("usage: python -m competition.sketch.judge pixels <out.json.gz> <episodes.jsonl>...")
-    sys.stdout.write(f"{build_pixels(sys.argv[3:], sys.argv[2])} designs\n")
+    if len(sys.argv) >= 4 and sys.argv[1] == "pixels":
+        sys.stdout.write(f"{build_pixels(sys.argv[3:], sys.argv[2])} designs\n")
+    elif len(sys.argv) >= 6 and sys.argv[1] == "rows":
+        import json
+
+        shards = [int(s) for s in sys.argv[4].split(",")]
+        cache = sys.argv[6] if len(sys.argv) > 6 else None
+        sys.stdout.write(json.dumps(build_rows(sys.argv[2], int(sys.argv[3]), shards, int(sys.argv[5]), cache)) + "\n")
+    else:
+        sys.exit(
+            "usage: python -m competition.sketch.judge pixels <out.json.gz> <episodes.jsonl>...\n"
+            "       python -m competition.sketch.judge rows <out.jsonl> <count> <shard,shard,...> <seed> [wordbox cache]"
+        )
