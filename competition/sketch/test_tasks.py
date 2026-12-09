@@ -812,6 +812,8 @@ def test_human_page_names_a_recoloured_graphic_and_shows_its_colour():
     assert lines[0] == '- Recolour the blue square graphic behind "Free Exam" to brown (#a52a2a)'
     assert lines[1] == '- Recolour the blue graphic at the bottom right, near "Jarrell" to #ec407a (a pink)'
     assert human._color_words("#fb8c00") == "#fb8c00 (an orange)"
+    assert human.pens(edits)[:5] == ["#e5484d", "#1f6feb", "#111111", "#a52a2a", "#ec407a"]
+    assert "#ffa500" in human.pens([])
     after = showcase.compose(showcase._shown(scene, markup.apply_ops(scene, edits)))
     assert after.getpixel((25, 155))[:3] == (165, 42, 42)  # L2's own pixels, now brown
     assert after.getpixel((345, 245))[:3] == (236, 64, 122)

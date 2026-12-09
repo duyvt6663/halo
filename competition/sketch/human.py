@@ -27,6 +27,8 @@ from PIL import Image, ImageDraw
 SHOWN_MAX = 1024  # the long side of the images people draw on; the design is scaled back up for the episode
 PART_MAX = 30  # items in one request: 60 images, well inside the request's 80 files and 12 MiB
 JPEG_QUALITY = 85
+DEFAULT_PENS = ("#e5484d", "#1f6feb", "#111111")  # Research Crafter's own pens (web/src/lib/sketch.ts)
+PALETTE = ("#ffa500", "#2da44e", "#ffd700", "#8250df", "#ec407a", "#a52a2a", "#ffffff")  # orange, green, ..., white
 KIND_WORDS = {
     "move": "move {label} {where}",
     "resize": "resize {label} to {percent}%",
@@ -127,6 +129,12 @@ def _where(op: dict) -> str:
     return " and ".join(p for p in parts if p)
 
 
+def pens(edits: list[dict]) -> list[str]:
+    """The pens an item offers: Research Crafter's three, each colour the edits recolour to (so a swatch can match it
+    exactly), then a palette. With only red, blue and black, an orange recolour could not be drawn (p4-14)."""
+    return list(dict.fromkeys([*DEFAULT_PENS, *(op["color"] for op in edits if op["op"] == "color"), *PALETTE]))
+
+
 def changes(scene: dict, edits: list[dict]) -> list[str]:
     """The reference edits in words, one line each, for the item's page (the "after" image is the main cue)."""
     lines = []
@@ -191,7 +199,7 @@ def request(args: argparse.Namespace) -> None:
             "title": f"Mark up design {number} so it becomes the one on the right",
             "summary": "Draw on the left image the way you would ask a designer for the change; the right is the goal.",
             "details": "**What changed:**\n" + "\n".join(changes(design, record["edits"])),
-            "image": f"d/{item_id}-before.jpg",
+            "image": f"d/{item_id}-before.jpg", "pens": pens(record["edits"]),
             "reference": [{"src": f"d/{item_id}-after.jpg", "caption": "After the edit"}],
         })  # fmt: skip
         manifest[item_id] = {"episode": record["id"], "scale": scale}
