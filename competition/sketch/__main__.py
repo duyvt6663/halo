@@ -167,7 +167,7 @@ def score_endpoint(args: argparse.Namespace) -> None:
                 if ops and played["scene"] is not None:
                     try:
                         picked = judge.choose(judge.with_pixels(episode, pixels), ops, args.base_url, args.model,
-                                              api_key, args.judge_margin)  # fmt: skip
+                                              api_key, args.judge_margin, args.judge_mode)  # fmt: skip
                         judged = grade(episode, markup.apply_ops(episode["scene"], picked["ops"]))
                     except (KeyError, ValueError, RuntimeError, OSError) as exc:
                         picked, judged = {"family": "error", "error": repr(exc)[:200]}, outcome
@@ -269,6 +269,7 @@ def main() -> None:
     command = commands.add_parser("score-endpoint")
     command.add_argument("--episodes", type=Path, required=True, help="eval.jsonl from the prepare stage")
     command.add_argument("--judge", type=Path, help="layer pictures (judge.py pixels): pick among rendered readings")
+    command.add_argument("--judge-mode", choices=("letter", "think"), default="letter")
     command.add_argument("--judge-margin", type=float, default=0.0, help="lead an option needs over the own answer")
     command.add_argument("--base-url", required=True, help="an OpenAI-compatible base URL ending in /v1")
     command.add_argument("--model", required=True)

@@ -163,48 +163,71 @@ def sheet(episode: dict, options: list, width: int = 1024):
 # --- asking the judge ------------------------------------------------------------------------------------------------
 
 
-def ask(base_url: str, model: str, picture, count: int, api_key: str | None = None) -> list[float]:
-    """The judge's probability for each of the first count letters, read from the first answer token."""
+def _post(base_url: str, body: dict, api_key: str | None) -> dict:
     import json  # noqa: PLC0415
-    from math import exp  # noqa: PLC0415
     from urllib.request import Request, urlopen  # noqa: PLC0415
+
+    headers = {"Content-Type": "application/json", "User-Agent": "halo-sketch-eval/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = Request(base_url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(), headers=headers)
+    with urlopen(request, timeout=300) as response:  # noqa: S310 - the endpoint the caller names
+        return json.loads(response.read())
+
+
+def ask(base_url: str, model: str, picture, count: int, api_key: str | None = None, mode: str = "letter") -> dict:
+    """The judge's probability for each of the first count letters. mode "letter": read from the first token after
+    "Answer:" (no reasoning; "mass" is the probability the letters had together). mode "think": the model reasons at
+    low effort and writes its answer; the letter it names gets probability 1."""
+    import re  # noqa: PLC0415
+    from math import exp  # noqa: PLC0415
 
     from .tasks import image_data_url  # noqa: PLC0415
 
+    user = {"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": image_data_url(picture)}},
+        {"type": "text", "text": QUESTION.format(last=LETTERS[count - 1])},
+    ]}  # fmt: skip
+    if mode == "think":
+        body = {"model": model, "messages": [user], "max_tokens": 1536, "temperature": 0,
+                "chat_template_kwargs": {"reasoning_effort": "low"}}  # fmt: skip
+        content = (_post(base_url, body, api_key)["choices"][0]["message"].get("content") or "").strip()
+        found = re.findall(rf"\b([{LETTERS[:count]}])\b", content)
+        probs = [0.0] * count
+        if found:
+            probs[LETTERS.index(found[-1])] = 1.0
+        else:
+            probs = [1.0 / count] * count
+        return {"probs": probs, "mass": 1.0 if found else 0.0, "said": content[-80:]}
     body = {
         "model": model,
-        "messages": [
-            {"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": image_data_url(picture)}},
-                {"type": "text", "text": QUESTION.format(last=LETTERS[count - 1])},
-            ]},
-            {"role": "assistant", "content": "Answer:"},
-        ],
+        "messages": [user, {"role": "assistant", "content": "Answer:"}],
         "add_generation_prompt": False,
         "continue_final_message": True,
         "max_tokens": 1,
         "temperature": 0,
         "logprobs": True,
         "top_logprobs": 20,
-    }  # fmt: skip
-    headers = {"Content-Type": "application/json", "User-Agent": "halo-sketch-eval/1.0"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = Request(base_url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(), headers=headers)
-    with urlopen(request, timeout=300) as response:  # noqa: S310 - the endpoint the caller names
-        payload = json.loads(response.read())
-    top = payload["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+    }
+    top = _post(base_url, body, api_key)["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
     mass = [0.0] * count
     for entry in top:
         token = entry["token"].strip()
         if len(token) == 1 and token in LETTERS[:count]:
             mass[LETTERS.index(token)] += exp(entry["logprob"])
     total = sum(mass)
-    return [m / total for m in mass] if total > 0 else [1.0 / count] * count
+    probs = [m / total for m in mass] if total > 0 else [1.0 / count] * count
+    return {"probs": probs, "mass": round(total, 4), "top": [(e["token"], round(e["logprob"], 2)) for e in top[:5]]}
 
 
 def choose(
-    episode: dict, ops: list[dict], base_url: str, model: str, api_key: str | None = None, margin: float = 0.0
+    episode: dict,
+    ops: list[dict],
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    margin: float = 0.0,
+    mode: str = "letter",
 ) -> dict:
     """Pick among ops and its variants: groups of up to four (the model's own answer in the first), each group asked
     twice (as listed and reversed, to cancel position bias), winners meet until one is left. An option replaces the
@@ -220,7 +243,7 @@ def choose(
             pictures[k] = render_option(episode, readings[k][1], ink)
         return pictures[k]
 
-    alive, asked, own_score = list(range(len(readings))), 0, None
+    alive, asked, own_score, rounds = list(range(len(readings))), 0, None, []
     while len(alive) > 1:
         winners = []
         for start in range(0, len(alive), 4):
@@ -228,21 +251,26 @@ def choose(
             if len(group) == 1:
                 winners += group
                 continue
-            score = [0.0] * len(group)
+            score, seen = [0.0] * len(group), []
             for order in (list(range(len(group))), list(reversed(range(len(group))))):
-                probs = ask(base_url, model, sheet(episode, [picture(group[i]) for i in order]), len(group), api_key)
+                got = ask(base_url, model, sheet(episode, [picture(group[i]) for i in order]), len(group), api_key,
+                          mode)  # fmt: skip
                 asked += 1
+                seen.append({k: v for k, v in got.items() if k != "probs"})
                 for position, i in enumerate(order):
-                    score[i] += probs[position] / 2
+                    score[i] += got["probs"][position] / 2
             best = max(range(len(group)), key=lambda i: score[i])
             if 0 in group:
                 own_score = score[group.index(0)]
                 if best != group.index(0) and score[best] - own_score <= margin:
                     best = group.index(0)
+            rounds.append({"group": [readings[k][0] for k in group], "score": [round(s, 3) for s in score],
+                           "asks": seen})  # fmt: skip
             winners.append(group[best])
         alive = winners
     family, chosen = readings[alive[0]]
-    return {"ops": chosen, "family": family, "options": len(readings), "asked": asked, "own_score": own_score}
+    return {"ops": chosen, "family": family, "options": len(readings), "asked": asked, "own_score": own_score,
+            "rounds": rounds}  # fmt: skip
 
 
 # --- layer pixels ----------------------------------------------------------------------------------------------------

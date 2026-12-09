@@ -77,4 +77,4 @@ healthy || { echo "vLLM not healthy after 20 minutes" >&2; exit 1; }
 
 python3 -m competition.sketch score-endpoint --episodes "$EPISODES" --base-url "http://127.0.0.1:$PORT/v1" \
   --model "$SERVED" --count "$COUNT" --seed "$SEED" --temperature 0.7 --top-p 0.8 --max-tokens "${MAX_TOKENS:-2048}" \
-  --concurrency 32 ${PROMPT:+--prompt "$PROMPT"} ${JUDGE:+--judge "$JUDGE" --judge-margin "${JUDGE_MARGIN:-0}"} --out "$OUT/$NAME.jsonl" | tee "$OUT/$NAME.summary.json"
+  --concurrency 32 ${PROMPT:+--prompt "$PROMPT"} ${JUDGE:+--judge "$JUDGE" --judge-margin "${JUDGE_MARGIN:-0}" --judge-mode "${JUDGE_MODE:-letter}"} --out "$OUT/$NAME.jsonl" | tee "$OUT/$NAME.summary.json"
