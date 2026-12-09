@@ -26,7 +26,9 @@ from .scene import (  # noqa: F401 - re-exported: callers import these from task
     apply_ops,
     art_boxes,
     get_layer,
+    grade_with_twins,
     inspect_scene,
+    twins,
 )
 
 SYSTEM_PROMPT = (
@@ -98,8 +100,9 @@ _SEEN: dict[tuple, set] = {}
 
 
 def _visible(scene: dict) -> set:
-    """The editable layers that show in the composed design: removing one changes at least 2% of its box by more than
-    24 levels (an empty picture, a layer hidden under another or one the colour of what lies beneath does not)."""
+    """The editable layers that show in the composed design: removing one, with any stacked twin of it (scene.twins),
+    changes at least 2% of its box by more than 24 levels (an empty picture, a layer hidden under another or one the
+    colour of what lies beneath does not; a copy under its twin does, since the answer key takes either copy)."""
     key = (scene["id"], *((lay["id"], *_box(lay), hash(lay["image"])) for lay in scene["layers"]))
     if key not in _SEEN:
         if len(_SEEN) > 512:
@@ -114,7 +117,8 @@ def _visible(scene: dict) -> set:
             y1 = min(scene["height"], layer["y"] + layer["height"])
             if x1 <= x0 or y1 <= y0:
                 continue
-            rest = compose({**scene, "layers": [other for other in scene["layers"] if other is not layer]})
+            gone = {layer["id"], *twins(scene, layer["id"])}
+            rest = compose({**scene, "layers": [other for other in scene["layers"] if other["id"] not in gone]})
             diff = ImageChops.difference(full.crop((x0, y0, x1, y1)), rest.crop((x0, y0, x1, y1)))
             changed = sum(diff.convert("L").point(lambda v: 255 if v > 24 else 0).histogram()[255:])
             if changed >= 0.02 * layer["width"] * layer["height"]:
@@ -123,19 +127,10 @@ def _visible(scene: dict) -> set:
     return _SEEN[key]
 
 
-def _iou(a: dict, b: dict) -> float:
-    ax0, ay0, ax1, ay1 = _box(a)
-    bx0, by0, bx1, by1 = _box(b)
-    inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
-    return inter / max(1, a["width"] * a["height"] + b["width"] * b["height"] - inter)
-
-
 def _clear_target(scene: dict, layer: dict) -> bool:
-    """A layer a clean build may edit: it shows, and no layer of its kind sits on it at nearly the same box (a twin
-    the eye can't tell from it, so the answer key could name either)."""
-    return layer["id"] in _visible(scene) and not any(
-        other is not layer and other["kind"] == layer["kind"] and _iou(layer, other) > 0.8 for other in scene["layers"]
-    )
+    """A layer a clean build may edit: it shows. A layer with a stacked twin stays a target (owner, 9 December 2026):
+    the answer key takes the edit on either copy (scene.grade_with_twins)."""
+    return layer["id"] in _visible(scene)
 
 
 def _clear_tails(scene: dict, layer: dict, dx: float, dy: float) -> list:
@@ -828,9 +823,15 @@ def _sample_mark(design: dict, layer: dict, ops: list, pool: list, used: set, ge
 
 
 def grade(episode: dict, scene: dict | None) -> dict:
-    """Each edit within tolerance, and every other layer exactly as it was."""
+    """Each edit within tolerance, and every other layer exactly as it was; an edit may land on a stacked twin of its
+    layer instead (scene.grade_with_twins)."""
     if episode.get("api", 1) == 2:
         return markup.grade(episode, scene)
+    return grade_with_twins(_grade_v1, episode, scene)
+
+
+def _grade_v1(episode: dict, scene: dict | None) -> dict:
+    """API 1: each edit within tolerance, and every other layer exactly as it was."""
     expected = apply_ops(episode["scene"], episode["edits"])
     original = episode["scene"]
     tolerance = POSITION_TOLERANCE * max(original["width"], original["height"])

@@ -46,6 +46,7 @@ from .scene import (
     _note_spot,
     _xy,
     get_layer,
+    grade_with_twins,
     note_blocks,
 )
 from .scene import apply_ops as apply_v1
@@ -353,6 +354,11 @@ def _same(want: dict, got: dict, tolerance: float, size_tolerance: float) -> boo
 
 
 def grade(episode: dict, scene: dict | None) -> dict:
+    """_grade, also passing an edit made on a stacked twin of its layer instead (scene.grade_with_twins)."""
+    return grade_with_twins(_grade, episode, scene)
+
+
+def _grade(episode: dict, scene: dict | None) -> dict:
     """Each edit within tolerance (position and size as in API 1, text equal up to case and spacing, colour within
     COLOR_PASS, style exact; an added text within ADD_TOLERANCE of its spot), and every other layer as it was."""
     original = episode["scene"]

@@ -745,11 +745,13 @@ def test_swap_heads_stay_on_their_layers():
     assert swap_ends((0, 0), (100, 0), ((-200, -50, 200, 50), (-100, -50, 300, 50))) == ((18.0, 0.0), (82.0, 0.0))
 
 
-def test_clean_build_skips_hidden_and_twin_layers():
-    """Clean builds (9 December 2026) never edit a layer that doesn't show (here L6, painted the background's colour)
-    or one under a stacked twin (here L2, with a copy on top); the old build does, and stays as it was."""
+def test_clean_build_skips_hidden_layers_but_keeps_twins():
+    """Clean builds (9 December 2026) never edit a layer that doesn't show (here L6, painted the background's colour);
+    the old build does, and stays as it was. A layer under a stacked twin (here L2, with a copy on top) stays a
+    target in both: the answer key takes the edit on either copy (owner, decisions/v43-fixes)."""
     design = _design()
     design["layers"][5] = {**design["layers"][5], "image": design["layers"][0]["image"]}
+    design["layers"][1] = {**design["layers"][1], "image": _png((250, 250, 250, 255))}  # stands out from L1
     design["layers"].append({**design["layers"][1], "id": "L7", "editable": False})
     touched = {False: set(), True: set()}
     for clean in (False, True):
@@ -758,8 +760,8 @@ def test_clean_build_skips_hidden_and_twin_layers():
             if episode is not None:
                 touched[clean] |= {edit.get(key) for edit in episode["edits"] for key in ("id", "with")} - {None}
     assert {"L2", "L6"} <= touched[False]
-    assert not {"L2", "L6"} & touched[True]
-    assert touched[True]
+    assert "L6" not in touched[True]
+    assert "L2" in touched[True]
 
 
 def test_clean_note_needs_a_clear_spot():
@@ -813,3 +815,23 @@ def test_human_page_names_a_recoloured_graphic_and_shows_its_colour():
     after = showcase.compose(showcase._shown(scene, markup.apply_ops(scene, edits)))
     assert after.getpixel((25, 155))[:3] == (165, 42, 42)  # L2's own pixels, now brown
     assert after.getpixel((345, 245))[:3] == (236, 64, 122)
+
+
+def test_answer_key_takes_an_edit_on_either_stacked_copy():
+    """Two identical layers on top of each other read as one, so a move asked of L2 passes when the model moves its
+    twin L7 instead; moving both, or moving L7 along with L2's edit elsewhere, still fails."""
+    from .scene import twins  # noqa: PLC0415
+
+    design = _design()
+    design["layers"].append({**design["layers"][1], "id": "L7"})
+    episode = {"scene": design, "edits": [{"op": "move", "id": "L2", "dx": 120, "dy": 40}]}
+    assert twins(design, "L2") == ["L7"] and twins(design, "L3") == []
+    asked = apply_ops(design, episode["edits"])
+    on_twin = apply_ops(design, [{"op": "move", "id": "L7", "dx": 120, "dy": 40}])
+    both = apply_ops(asked, [{"op": "move", "id": "L7", "dx": 120, "dy": 40}])
+    assert grade(episode, asked)["success"] and "twin" not in grade(episode, asked)
+    assert grade(episode, on_twin) == {**grade(episode, asked), "twin": True}
+    assert not grade(episode, both)["success"]
+    assert not grade(episode, design)["success"]
+    api2 = {**episode, "api": 2}
+    assert grade(api2, on_twin)["success"] and not grade(api2, both)["success"]

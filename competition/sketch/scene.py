@@ -4,6 +4,7 @@ markup.py (tool API 2) both build on it."""
 
 from contextvars import ContextVar
 from copy import deepcopy
+from itertools import islice, product
 from random import Random
 
 FIELDS = {
@@ -92,6 +93,59 @@ def _overlap(a: dict, b: dict) -> float:
     bx0, by0, bx1, by1 = _box(b)
     inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
     return inter / max(1, min(a["width"] * a["height"], b["width"] * b["height"]))
+
+
+def _iou(a: dict, b: dict) -> float:
+    ax0, ay0, ax1, ay1 = _box(a)
+    bx0, by0, bx1, by1 = _box(b)
+    inter = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
+    return inter / max(1, a["width"] * a["height"] + b["width"] * b["height"] - inter)
+
+
+TWIN_IOU = 0.8  # box overlap (intersection over union) above which two layers of one kind read as one
+
+
+def twins(scene: dict, layer_id: str) -> list[str]:
+    """The layers stacked on layer_id that the eye can't tell from it: the same kind at nearly the same box (a title
+    and its shadow copy, say). A mark on the spot picks either, so the answer key takes an edit on any of them."""
+    layer = get_layer(scene, layer_id)
+    if layer is None:
+        return []
+    return [
+        other["id"] for other in scene["layers"]
+        if other is not layer and other["kind"] == layer["kind"] and _iou(layer, other) > TWIN_IOU
+    ]  # fmt: skip
+
+
+def twin_variants(scene: dict, edits: list[dict], limit: int = 64) -> list[list[dict]]:
+    """The edits with their target ids ("id", "with") swapped for stacked twins (twins), every combination except
+    the edits as given, at most limit of them; [] when no target has a twin."""
+    slots = [(i, key) for i, op in enumerate(edits) for key in ("id", "with") if key in op and twins(scene, op[key])]
+    choices = [[edits[i][key], *twins(scene, edits[i][key])] for i, key in slots]
+    variants = []
+    for combo in islice(product(*choices), 1, limit + 1):
+        variant = deepcopy(edits)
+        for (i, key), layer_id in zip(slots, combo, strict=True):
+            variant[i][key] = layer_id
+        variants.append(variant)
+    return variants
+
+
+def grade_with_twins(grade_one, episode: dict, scene: dict | None) -> dict:
+    """grade_one's result, or, when it fails, the first passing result with an edit moved to a stacked twin of its
+    layer (marked "twin": True). On 9 December 2026 the owner chose to keep requests on stacked copies and accept
+    either copy, instead of the clean build dropping them (decisions/v43-fixes)."""
+    result = grade_one(episode, scene)
+    if result["success"] or scene is None:
+        return result
+    for edits in twin_variants(episode["scene"], episode["edits"]):
+        try:
+            other = grade_one({**episode, "edits": edits}, scene)
+        except ValueError:  # the twin can't take the edit (not editable, or a swap with itself)
+            continue
+        if other["success"]:
+            return {**other, "twin": True}
+    return result
 
 
 def _on_canvas(layer: dict, scene: dict, share: float = 0.9) -> bool:
