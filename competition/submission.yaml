@@ -54,7 +54,7 @@ base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "bash competition/sketch/eval.sh --adapter obello-duy/halo-sketch-muse-glimmer-30b-lora --prompt 6 --seed 0"       # ONE command that reproduces your result
+  command: "bash competition/sketch/eval.sh --adapter halo-sketch/halo-sketch-muse-glimmer-30b-lora --prompt 6 --seed 0"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -121,15 +121,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "obello-duy/halo-sketch-muse-glimmer-30b-lora"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "halo-sketch/halo-sketch-muse-glimmer-30b-lora"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
   recipe: "competition/sketch/configs/muse-glimmer-30b-sketch-lora-v42.yaml"            # path of the Halo config you trained with
   command: "bash competition/sketch/get_data.sh && torchrun --nproc_per_node 4 scripts/training/sft.py competition/sketch/configs/muse-glimmer-30b-sketch-lora-v42.yaml --gradient_accumulation_steps=1"           # the training command you ran. Its seed goes in result.seed.
-  dataset: "obello-duy/halo-sketch-edits"           # where your FULL training dataset is, on HuggingFace
+  dataset: "halo-sketch/halo-sketch-edits"           # where your FULL training dataset is, on HuggingFace
   dataset_code: "competition/sketch/build_data.py"      # path of the code that generated it
   generated_with: ["vLLM on Modal: meta-models/Muse-Glimmer-30B"]    # models that generated the data, each as "<service>: <model>"
-  eval_command: "bash competition/sketch/eval.sh --adapter obello-duy/halo-sketch-muse-glimmer-30b-lora --prompt 6 --seed 0"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: "obello-duy/halo-sketch-edits"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  eval_command: "bash competition/sketch/eval.sh --adapter halo-sketch/halo-sketch-muse-glimmer-30b-lora --prompt 6 --seed 0"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "halo-sketch/halo-sketch-edits"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 

@@ -10,7 +10,7 @@
 # (--version 4 needs Tesseract, or the word-box cache v4/wordboxes.json); the general replay rows inside the mixes were
 # sampled from the base model (competition/sketch/replay.py).
 set -euo pipefail
-REPO="${SKETCH_DATASET:-obello-duy/halo-sketch-edits}"
+REPO="${SKETCH_DATASET:-halo-sketch/halo-sketch-edits}"
 python3 - "$REPO" "${1:-}" <<'PY'
 import sys
 from huggingface_hub import hf_hub_download

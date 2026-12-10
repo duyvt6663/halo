@@ -39,7 +39,7 @@ Strict pass rate on 300 held-out requests (`v43/eval-300.jsonl`): one request on
 ## How to reproduce
 
 ```bash
-bash competition/sketch/eval.sh --adapter obello-duy/halo-sketch-muse-glimmer-30b-lora --prompt 6 --seed 0
+bash competition/sketch/eval.sh --adapter halo-sketch/halo-sketch-muse-glimmer-30b-lora --prompt 6 --seed 0
 # the base model: the same command without --adapter
 ```
 

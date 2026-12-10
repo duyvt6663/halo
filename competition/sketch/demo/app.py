@@ -32,7 +32,7 @@ if modal.is_local():
 from competition.sketch.infra.modal_images import halo_vllm_image  # noqa: E402, I001
 MODEL = "meta-models/Muse-Glimmer-30B"
 REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
-ADAPTER = "obello-duy/halo-sketch-muse-glimmer-30b-lora"
+ADAPTER = "halo-sketch/halo-sketch-muse-glimmer-30b-lora"
 ADAPTER_REVISION = "c2eac5e66ee373a07a0874de0c525cbd595e586d"  # the entry: v4.2 at 0.8 strength (lora_alpha 102, E30)
 DESIGNS = Path(os.environ.get("DEMO_DESIGNS", SKETCH / "data" / "demo" / "designs.json.gz"))
 SAMPLING = {"temperature": 0.7, "top_p": 0.8, "max_tokens": 2048}  # eval.sh's
